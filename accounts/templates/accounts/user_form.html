@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}{{ titulo }} · SGRS{% endblock %}
+{% block content %}
+<div class="mx-auto" style="max-width: 720px;">
+  <a href="{% url 'accounts:user_list' %}" class="text-decoration-none">← Usuários</a>
+  <h1 class="h2 mt-3 mb-4">{{ titulo }}</h1>
+  <div class="card border-0 shadow-sm"><div class="card-body p-4">
+    <form method="post" novalidate>{% csrf_token %}
+      {% include "core/form_fields.html" with form=form %}
+      <div class="d-flex gap-2 mt-4"><button class="btn btn-primary" type="submit">Salvar usuário</button><a class="btn btn-outline-secondary" href="{% url 'accounts:user_list' %}">Voltar</a></div>
+    </form>
+  </div></div>
+</div>
+{% endblock %}

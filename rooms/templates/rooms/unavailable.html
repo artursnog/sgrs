@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block title %}Consulta temporariamente indisponível · SGRS{% endblock %}
+{% block content %}
+<div class="alert alert-warning" role="alert"><h1 class="h4">Não foi possível consultar a disponibilidade</h1><p>A consulta está temporariamente indisponível. Tente novamente em alguns instantes.</p><p class="mb-0">A disponibilidade das salas não foi calculada.</p></div>
+<a href="{% url 'rooms:availability' %}" class="btn btn-primary">Tentar novamente</a>
+{% endblock %}

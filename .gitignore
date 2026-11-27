@@ -1,0 +1,68 @@
+# ---------------------------------------------------------------
+# Segredos e configuração local (NUNCA versionar)
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.ppk
+credentials*
+secrets*
+.aws/
+
+# ---------------------------------------------------------------
+# Ambiente Python
+# ---------------------------------------------------------------
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---------------------------------------------------------------
+# Django: arquivos gerados, bancos e uploads locais
+# ---------------------------------------------------------------
+staticfiles/
+media/
+*.sqlite3
+*.db
+*.dump
+*.sql
+*.backup
+*.log
+
+# Testes e cobertura
+.coverage
+.coverage.*
+htmlcov/
+
+# ---------------------------------------------------------------
+# Documentação em Markdown: por enquanto nenhum .md é versionado
+# (para publicar o README depois, adicione a linha: !README.md)
+# ---------------------------------------------------------------
+*.md
+
+# ---------------------------------------------------------------
+# Editores, ferramentas e sistema operacional
+# ---------------------------------------------------------------
+.claude/
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Pacotes e arquivos compactados
+*.zip
+*.tar.gz

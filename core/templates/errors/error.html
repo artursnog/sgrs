@@ -1,0 +1,1 @@
+{% extends 'base.html' %}{% block title %}{{ code }} · SGRS{% endblock %}{% block content %}<div class="panel p-5 text-center"><h1>{{ code }}</h1><p>{{ message }}</p><a class="btn btn-primary" href="{% url 'rooms:availability' %}">Voltar à consulta</a></div>{% endblock %}

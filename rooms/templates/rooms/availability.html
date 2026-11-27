@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Disponibilidade de salas · SGRS{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-4">
+  <div><p class="text-uppercase text-muted small fw-semibold mb-1">Planeje suas atividades</p><h1 class="h2 mb-2">Disponibilidade de salas</h1><p class="text-muted mb-0">Escolha um período para consultar espaços e equipamentos.</p></div>
+  {% if user.is_administrador %}<a class="btn btn-primary" href="{% url 'bookings:booking_create' %}">Nova reserva</a>{% else %}<a class="btn btn-primary" href="{% url 'bookings:booking_request' %}">Solicitar reserva</a>{% endif %}
+</div>
+<section class="card border-0 shadow-sm mb-4" aria-label="Filtros de disponibilidade">
+  <div class="card-body p-4"><form method="get">
+    {% if form.non_field_errors %}<div class="alert alert-danger" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    <div class="row g-3">
+      {% for field in form %}<div class="col-sm-6 col-lg-{% if field.name == 'sala' %}4{% else %}2{% endif %}"><label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% for error in field.errors %}<div class="text-danger small mt-1">{{ error }}</div>{% endfor %}</div>{% endfor %}
+      <div class="col-12 d-flex flex-wrap align-items-center gap-3"><button class="btn btn-primary px-4" type="submit">Pesquisar salas</button><a href="{% url 'rooms:availability' %}" class="text-decoration-none">Limpar filtros</a><span class="small text-muted">Horário local: America/Fortaleza.</span></div>
+    </div>
+  </form></div>
+</section>
+{% if consulta_valida %}
+<div class="row g-3 mb-4">
+  <div class="col-4"><div class="card border-0 bg-success-subtle h-100"><div class="card-body"><span class="h3 d-block mb-1">{{ counts.livres }}</span><span class="small">Salas livres</span></div></div></div>
+  <div class="col-4"><div class="card border-0 bg-warning-subtle h-100"><div class="card-body"><span class="h3 d-block mb-1">{{ counts.ocupadas }}</span><span class="small">Salas ocupadas</span></div></div></div>
+  <div class="col-4"><div class="card border-0 bg-secondary-subtle h-100"><div class="card-body"><span class="h3 d-block mb-1">{{ counts.indisponiveis }}</span><span class="small">Indisponíveis</span></div></div></div>
+</div>
+<div class="d-flex flex-wrap gap-3 mb-3 small" aria-label="Legenda da agenda"><span><span class="badge text-bg-success">Livre</span> Sem ocupação</span><span><span class="badge text-bg-warning">Ocupado</span> Reserva ativa</span><span><span class="badge text-bg-secondary">Indisponível</span> Bloqueio administrativo</span></div>
+{% if resultados %}
+<div class="card border-0 shadow-sm mb-4"><div class="card-body p-0"><div class="table-responsive">
+<table class="table table-bordered align-middle mb-0 text-center"><caption class="visually-hidden">Grade de disponibilidade por sala e horário</caption><thead class="table-light"><tr><th scope="col" class="text-start px-3" style="min-width:200px">Sala / período consultado</th>{% for slot in slots %}<th scope="col" class="small" style="min-width:100px">{{ slot.inicio|time:"H:i" }}<br><span class="fw-normal">{{ slot.fim|time:"H:i" }}</span></th>{% endfor %}</tr></thead><tbody>
+{% for item in resultados %}<tr><th scope="row" class="text-start px-3"><a href="{% url 'rooms:room_detail' item.sala.pk %}?{{ search_query }}" class="text-decoration-none">{{ item.sala.nome }}</a><small class="d-block fw-normal text-muted">Bloco {{ item.sala.bloco }} · {{ item.sala.capacidade }} pessoas</small><span class="badge mt-2 {% if item.status == 'LIVRE' %}text-bg-success{% elif item.status == 'OCUPADO' %}text-bg-warning{% else %}text-bg-secondary{% endif %}">{% if item.status == 'LIVRE' %}Livre{% elif item.status == 'OCUPADO' %}Ocupado{% else %}Indisponível{% endif %}</span></th>{% for cell in item.cells %}<td class="{% if cell.status == 'LIVRE' %}table-success{% elif cell.status == 'OCUPADO' %}table-warning{% else %}table-secondary{% endif %}"><span class="small">{% if cell.status == 'LIVRE' %}Livre{% elif cell.status == 'OCUPADO' %}Ocupado{% else %}Indisponível{% endif %}</span></td>{% endfor %}</tr>{% endfor %}
+</tbody></table></div><p class="small text-secondary px-3 py-3 mb-0">Agenda em intervalos de até 30 minutos. Uma célula ocupada indica ao menos uma reserva em parte desse intervalo. Cada coluna informa o intervalo exibido.</p></div></div>
+<p class="text-muted small">A disponibilidade corresponde à última consulta. O sistema verifica o período novamente ao registrar uma reserva.</p>
+{% else %}<div class="card border-0 shadow-sm"><div class="card-body p-5 text-center"><h2 class="h5">Nenhuma sala encontrada</h2><p class="text-muted mb-0">Revise os filtros ou solicite ao administrador o cadastro dos espaços.</p></div></div>{% endif %}
+{% else %}<div class="alert alert-warning" role="alert">Corrija os filtros para consultar a disponibilidade. Nenhum resultado foi calculado.</div>{% endif %}
+{% endblock %}

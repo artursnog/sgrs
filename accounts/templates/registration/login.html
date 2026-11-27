@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Entrar · SGRS{% endblock %}
+{% block content %}
+<div class="row justify-content-center py-4 py-lg-5"><div class="col-md-7 col-lg-5">
+  <div class="mb-4"><p class="text-primary fw-semibold mb-2">UFERSA · Reserva de salas</p><h1 class="h2">Bem-vindo ao SGRS</h1><p class="text-secondary">Entre para consultar os espaços e acompanhar suas reservas.</p></div>
+  <div class="card border-0 shadow-sm"><div class="card-body p-4">
+    <form method="post" novalidate>{% csrf_token %}
+      {% include "core/form_fields.html" with form=form %}
+      {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+      <button type="submit" class="btn btn-primary w-100 mt-3">Entrar</button>
+    </form>
+  </div></div>
+  <p class="text-secondary small mt-3">Precisa de uma conta ou esqueceu a senha? Procure a administração responsável pelo sistema.</p>
+</div></div>
+{% endblock %}

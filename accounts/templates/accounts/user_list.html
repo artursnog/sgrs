@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Usuários · SGRS{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4">
+  <div><p class="text-secondary mb-1">Administração</p><h1 class="h2 mb-0">Usuários e perfis</h1></div>
+  <a href="{% url 'accounts:user_create' %}" class="btn btn-primary">Novo usuário</a>
+</div>
+<div class="card border-0 shadow-sm"><div class="table-responsive">
+  <table class="table table-hover align-middle mb-0">
+    <thead><tr><th scope="col">Nome</th><th scope="col">E-mail</th><th scope="col">Perfil</th><th scope="col">Situação</th><th scope="col"><span class="visually-hidden">Ações</span></th></tr></thead>
+    <tbody>{% for usuario in page_obj %}
+      <tr><td>{{ usuario.nome }}</td><td>{{ usuario.email }}</td><td>{{ usuario.get_tipo_perfil_display }}</td>
+        <td>{% if usuario.esta_ativo %}<span class="badge text-bg-success">Ativo</span>{% else %}<span class="badge text-bg-secondary">Inativo</span>{% endif %}</td>
+        <td class="text-end"><a class="btn btn-sm btn-outline-primary" href="{% url 'accounts:user_update' usuario.pk %}">Editar<span class="visually-hidden"> {{ usuario.nome }}</span></a></td>
+      </tr>
+    {% empty %}<tr><td colspan="5" class="text-center text-secondary py-5">Nenhum usuário cadastrado.</td></tr>{% endfor %}</tbody>
+  </table>
+</div></div>
+{% if page_obj.has_other_pages %}<nav class="mt-3" aria-label="Paginação de usuários"><ul class="pagination">
+  {% if page_obj.has_previous %}<li class="page-item"><a class="page-link" href="?page={{ page_obj.previous_page_number }}">Anterior</a></li>{% endif %}
+  <li class="page-item disabled"><span class="page-link">Página {{ page_obj.number }} de {{ page_obj.paginator.num_pages }}</span></li>
+  {% if page_obj.has_next %}<li class="page-item"><a class="page-link" href="?page={{ page_obj.next_page_number }}">Próxima</a></li>{% endif %}
+</ul></nav>{% endif %}
+<p class="text-secondary small mt-3">Para revogar o acesso, edite a conta e desmarque “Conta ativa”. O histórico de reservas será preservado.</p>
+{% endblock %}
