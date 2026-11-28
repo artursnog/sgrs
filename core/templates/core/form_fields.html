@@ -1,5 +1,6 @@
 {% if form.non_field_errors %}<div class="alert alert-danger" role="alert">{{ form.non_field_errors }}</div>{% endif %}
-{% for field in form %}
+{% for field in form.visible_fields %}
+  {% if field.name == 'motivo_encerramento' or field.name == 'confirmar_encerramento' and not form.pede_motivo %}{% if form.afetadas %}{% include 'bookings/reservas_afetadas.html' %}{% endif %}{% endif %}
   <div class="mb-3 {% if field.field.widget.input_type == 'checkbox' %}form-check{% endif %}">
     {% if field.field.widget.input_type == 'checkbox' %}{{ field }} <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
     {% else %}<label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %} <span aria-label="obrigatório">*</span>{% endif %}</label>{{ field }}{% endif %}
@@ -7,3 +8,4 @@
     {% if field.errors %}<div id="{{ field.auto_id }}_error" class="text-danger small" role="alert">{% for error in field.errors %}<div>{{ error }}</div>{% endfor %}</div>{% endif %}
   </div>
 {% endfor %}
+{% for field in form.hidden_fields %}{{ field }}{% endfor %}
