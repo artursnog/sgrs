@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block title %}Notificações · SGRS{% endblock %}
+{% block content %}
+<div class="page-heading"><div><p class="eyebrow mb-2">Avisos do sistema</p><h1>Notificações</h1></div>
+{% if notificacoes_total %}<form method="post" action="{% url 'bookings:notification_dismiss_all' %}">{% csrf_token %}<button class="btn btn-outline-primary" type="submit">Marcar todas como vistas</button></form>{% endif %}</div>
+{% if page_obj %}
+<div class="list-group mb-4">
+{% for n in page_obj %}
+  <div class="list-group-item d-flex align-items-start gap-3{% if n.lida_em %} text-body-secondary{% endif %}">
+    <span class="badge text-bg-{{ n.cor }} mt-1">{{ n.get_tipo_display }}</span>
+    <div class="flex-grow-1 small">{{ n.mensagem }} <a href="{% url 'bookings:booking_detail' n.reserva_id %}">Ver reserva</a><span class="d-block">{{ n.criada_em|date:'d/m/Y H:i' }}{% if n.lida_em %} · vista em {{ n.lida_em|date:'d/m/Y H:i' }}{% else %} · <strong>não vista</strong>{% endif %}</span></div>
+    {% if not n.lida_em %}<form method="post" action="{% url 'bookings:notification_dismiss' n.pk %}">{% csrf_token %}<button class="btn btn-sm btn-outline-secondary" type="submit">Marcar como vista</button></form>{% endif %}
+  </div>
+{% endfor %}
+</div>
+{% if page_obj.has_other_pages %}<nav aria-label="Páginas de notificações" class="d-flex gap-3">{% if page_obj.has_previous %}<a href="?page={{ page_obj.previous_page_number }}">← Mais recentes</a>{% endif %}{% if page_obj.has_next %}<a href="?page={{ page_obj.next_page_number }}">Mais antigas →</a>{% endif %}</nav>{% endif %}
+{% else %}<div class="panel p-5 text-center"><h2 class="h5">Nenhuma notificação</h2><p class="text-secondary mb-0">Você será avisado aqui quando uma reserva sua for aprovada, recusada, alterada ou cancelada.</p></div>{% endif %}
+{% endblock %}
