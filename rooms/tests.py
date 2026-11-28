@@ -23,7 +23,7 @@ class AvailabilityTests(TestCase):
         cls.unavailable = Sala.objects.create(nome="Sala em manutenção", bloco="B", capacidade=40, situacao="INDISPONIVEL")
         cls.equipment = Equipamento.objects.create(sala=cls.room, nome="Projetor", quantidade=1, estado_conservacao="DEFEITUOSO")
         cls.booking = Reserva.objects.create(sala=cls.room, usuario=cls.other, criada_por=cls.admin, data=date(2030, 3, 20), horario_inicio=time(10), horario_fim=time(11))
-        cls.filters = {"data": "2030-03-20", "horario_inicio": "10:30", "horario_fim": "11:30"}
+        cls.filters = {"data": "2030-03-20", "turno": "M"}
 
     def setUp(self):
         self.client.force_login(self.user)
@@ -34,8 +34,11 @@ class AvailabilityTests(TestCase):
         statuses = {item["sala"].pk: item["status"] for item in response.context["resultados"]}
         self.assertEqual(statuses, {self.room.pk: "OCUPADO", self.free.pk: "LIVRE", self.unavailable.pk: "INDISPONIVEL"})
         self.assertContains(response, "Legenda da agenda")
-        self.assertContains(response, "10:30")
-        self.assertContains(response, "11:30")
+        # A reserva das 10:00 às 11:00 ocupa M4 (09:55–10:50) e M5 (10:50–11:45).
+        cells = next(item["cells"] for item in response.context["resultados"] if item["sala"].pk == self.room.pk)
+        self.assertEqual([cell["bloco"].codigo for cell in cells if cell["status"] == "OCUPADO"], ["M4", "M5"])
+        self.assertContains(response, "09:55–10:50")
+        self.assertContains(response, "Manhã (M)")
 
     def test_ca03_room_details_and_equipment(self):
         response = self.client.get(reverse("rooms:room_detail", args=[self.room.pk]), self.filters)
@@ -53,8 +56,8 @@ class AvailabilityTests(TestCase):
         self.assertNotContains(response, self.other.nome)
         self.assertNotContains(response, "Reservar esta sala")
 
-    def test_adjacent_period_is_free(self):
-        response = self.client.get(reverse("rooms:availability"), {**self.filters, "horario_inicio": "11:00"})
+    def test_other_turno_is_free(self):
+        response = self.client.get(reverse("rooms:availability"), {**self.filters, "turno": "T"})
         status = next(item["status"] for item in response.context["resultados"] if item["sala"].pk == self.room.pk)
         self.assertEqual(status, "LIVRE")
 
@@ -75,13 +78,34 @@ class AvailabilityTests(TestCase):
         self.assertContains(response, "Nenhuma sala encontrada")
         self.assertEqual(response.context["form"]["data"].value(), "2030-03-20")
 
-    def test_invalid_period_never_shows_free_results(self):
-        for end in ("10:30", "09:00"):
-            with self.subTest(end=end):
-                response = self.client.get(reverse("rooms:availability"), {**self.filters, "horario_fim": end})
+    def test_invalid_query_never_shows_free_results(self):
+        for bad in ({"turno": "X"}, {"data": "31/02/2030"}):
+            with self.subTest(bad=bad):
+                response = self.client.get(reverse("rooms:availability"), {**self.filters, **bad})
                 self.assertFalse(response.context["consulta_valida"])
                 self.assertEqual(response.context["resultados"], [])
-                self.assertContains(response, "O horário de término deve ser posterior ao início.")
+
+    def test_dia_inteiro_mostra_todos_os_blocos(self):
+        response = self.client.get(reverse("rooms:availability"), {"data": "2030-03-20"})
+        self.assertEqual([b.codigo for b in response.context["blocos"]][::5], ["M1", "T1", "N1"])
+        self.assertEqual(len(response.context["blocos"]), 14)
+
+    def test_bloco_livre_leva_ao_pedido_ja_preenchido(self):
+        response = self.client.get(reverse("rooms:availability"), {**self.filters, "sala": self.free.pk})
+        self.assertContains(response, f"/reservas/solicitar/?sala={self.free.pk}&amp;data=2030-03-20&amp;turno=M&amp;blocos=M3")
+        self.client.force_login(self.admin)
+        response = self.client.get(reverse("rooms:availability"), {**self.filters, "sala": self.free.pk})
+        self.assertContains(response, f"/reservas/nova/?sala={self.free.pk}&amp;data=2030-03-20&amp;turno=M&amp;blocos=M3")
+
+    def test_blocos_que_ja_comecaram_aparecem_encerrados(self):
+        from datetime import datetime
+        from django.utils import timezone
+        agora = timezone.make_aware(datetime(2030, 3, 20, 9, 0))
+        with patch("rooms.views.timezone.localtime", return_value=agora):
+            response = self.client.get(reverse("rooms:availability"), {**self.filters, "sala": self.free.pk})
+        status = [cell["status"] for cell in response.context["resultados"][0]["cells"]]
+        self.assertEqual(status, ["ENCERRADO", "ENCERRADO", "ENCERRADO", "LIVRE", "LIVRE"])
+        self.assertContains(response, "Encerrado")
 
     def test_ca10_unavailable_room_displays_warning_and_inventory(self):
         Equipamento.objects.create(sala=self.unavailable, nome="Quadro branco", quantidade=1)
@@ -90,7 +114,7 @@ class AvailabilityTests(TestCase):
         self.assertContains(response, "Quadro branco")
 
     def test_defective_equipment_does_not_block_room(self):
-        response = self.client.get(reverse("rooms:availability"), {**self.filters, "horario_inicio": "12:00", "horario_fim": "13:00", "sala": self.room.pk})
+        response = self.client.get(reverse("rooms:availability"), {**self.filters, "turno": "T", "sala": self.room.pk})
         self.assertEqual(response.context["resultados"][0]["status"], "LIVRE")
 
     def test_database_failure_reports_unknown_availability(self):
