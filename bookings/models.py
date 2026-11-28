@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from django.conf import settings
 from django.contrib.postgres.constraints import ExclusionConstraint
@@ -16,6 +16,17 @@ def reservation_period():
         models.ExpressionWrapper(F('data') + F('horario_fim'), output_field=models.DateTimeField()),
         Value('[)'), function='TSRANGE', output_field=DateTimeRangeField(),
     )
+
+
+def campo_inicio_ja_passou(data, horario_inicio):
+    """Nome do campo culpado se o início já passou (horário local); senão None."""
+    agora = timezone.localtime().replace(tzinfo=None, second=0, microsecond=0)
+    if datetime.combine(data, horario_inicio) >= agora:
+        return None
+    return 'data' if data < agora.date() else 'horario_inicio'
+
+
+INICIO_JA_PASSOU = 'O início da reserva já passou. Informe uma data e um horário futuros.'
 
 
 class Reserva(models.Model):
@@ -65,6 +76,20 @@ class Reserva(models.Model):
     def badge_class(self):
         return {'ATIVA': 'text-bg-success', 'PENDENTE': 'text-bg-warning', 'RECUSADA': 'text-bg-danger'}.get(self.status, 'text-bg-secondary')
 
+    @property
+    def motivo_encerramento(self):
+        """Motivo informado no cancelamento ou na recusa, se houver."""
+        if self.status not in (self.Status.CANCELADA, self.Status.RECUSADA):
+            return ''
+        evento = self.eventos.filter(operacao__in=['CANCELAMENTO', 'RECUSA']).order_by('-momento', '-pk').first()
+        return (evento.detalhes or {}).get('motivo', '') if evento else ''
+
+    @property
+    def horario_ufersa(self):
+        """Notação dos blocos, como "M345"; None se o horário não segue os blocos."""
+        from .horarios import notacao
+        return notacao(self.horario_inicio, self.horario_fim) if self.horario_inicio and self.horario_fim else None
+
     def clean(self):
         super().clean()
         if self.horario_inicio and self.horario_fim and self.horario_fim <= self.horario_inicio:
@@ -74,6 +99,12 @@ class Reserva(models.Model):
         errors = {}
         if self.sala_id and self.sala.situacao != 'DISPONIVEL':
             errors['sala'] = 'Esta sala está indisponível e não permite novas reservas.'
+        elif self.sala_id and self.data:
+            from rooms.models import Interdicao
+
+            interdicao = Interdicao.vigente(self.sala_id, self.data)
+            if interdicao:
+                errors['sala'] = f'Esta sala está interditada {interdicao.periodo} ({interdicao.motivo}). Escolha outra sala ou outra data.'
         if self.usuario_id and not self.usuario.esta_ativo:
             errors['usuario'] = 'O responsável está inativo. Selecione uma conta ativa.'
         if errors:
@@ -82,10 +113,9 @@ class Reserva(models.Model):
             return
         # Data válida: o início não pode já ter passado (horário local). Quem
         # registra é o administrador, sem exigência de antecedência mínima.
-        agora = timezone.localtime().replace(tzinfo=None, second=0, microsecond=0)
-        if datetime.combine(self.data, self.horario_inicio) < agora:
-            campo = 'data' if self.data < agora.date() else 'horario_inicio'
-            raise ValidationError({campo: 'O início da reserva já passou. Informe uma data e um horário futuros.'})
+        campo = campo_inicio_ja_passou(self.data, self.horario_inicio)
+        if campo:
+            raise ValidationError({campo: INICIO_JA_PASSOU})
         conflicts = type(self).objects.filter(
             data=self.data, status=self.Status.ATIVA,
             horario_inicio__lt=self.horario_fim, horario_fim__gt=self.horario_inicio,
@@ -115,7 +145,7 @@ class EventoReserva(models.Model):
         APROVACAO = 'APROVACAO', 'Aprovação'
         RECUSA = 'RECUSA', 'Recusa'
 
-    ROTULOS = {'sala': 'Sala', 'usuario': 'Responsável', 'data': 'Data', 'horario_inicio': 'Início', 'horario_fim': 'Término'}
+    ROTULOS = {'sala': 'Sala', 'usuario': 'Responsável', 'data': 'Data', 'horario_inicio': 'Início', 'horario_fim': 'Término', 'motivo': 'Motivo'}
 
     reserva = models.ForeignKey(Reserva, on_delete=models.PROTECT, related_name='eventos', verbose_name='Reserva')
     responsavel = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='eventos_de_reserva', verbose_name='Realizado por')
@@ -138,11 +168,60 @@ class EventoReserva(models.Model):
     @property
     def linhas(self):
         """Detalhes em texto para exibição, um item por campo."""
+        def legivel(campo, valor):
+            # Datas são gravadas em ISO (2026-12-01); na tela, dd/mm/aaaa. Vale também para registros antigos.
+            if campo == 'data' and isinstance(valor, str):
+                try:
+                    return date.fromisoformat(valor).strftime('%d/%m/%Y')
+                except ValueError:
+                    pass
+            return valor
+
+        # O PostgreSQL (jsonb) não guarda a ordem das chaves; exibimos na ordem de ROTULOS.
+        ordem = list(self.ROTULOS)
+        itens = sorted(self.detalhes.items(), key=lambda item: ordem.index(item[0]) if item[0] in ordem else len(ordem))
         linhas = []
-        for campo, valor in self.detalhes.items():
+        for campo, valor in itens:
             rotulo = self.ROTULOS.get(campo, campo)
             if isinstance(valor, dict):
-                linhas.append(f"{rotulo}: {valor.get('de')} → {valor.get('para')}")
+                linhas.append(f"{rotulo}: {legivel(campo, valor.get('de'))} → {legivel(campo, valor.get('para'))}")
             else:
-                linhas.append(f'{rotulo}: {valor}')
+                linhas.append(f'{rotulo}: {legivel(campo, valor)}')
         return linhas
+
+
+class Notificacao(models.Model):
+    """Aviso dentro do sistema sobre uma reserva (sem e-mail: LI-04).
+
+    Some da tela quando a pessoa marca como vista, mas continua guardado
+    (lida_em preenchido) para a página de histórico de notificações.
+    """
+
+    class Tipo(models.TextChoices):
+        RESERVA_REGISTRADA = 'REGISTRADA', 'Reserva registrada'
+        RESERVA_ALTERADA = 'ALTERADA', 'Reserva alterada'
+        RESERVA_CANCELADA = 'CANCELADA', 'Reserva cancelada'
+        SOLICITACAO_APROVADA = 'APROVADA', 'Solicitação aprovada'
+        SOLICITACAO_RECUSADA = 'RECUSADA', 'Solicitação recusada'
+        NOVA_SOLICITACAO = 'NOVA_SOLICITACAO', 'Nova solicitação'
+
+    destinatario = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='notificacoes', verbose_name='Destinatário')
+    reserva = models.ForeignKey(Reserva, on_delete=models.CASCADE, related_name='notificacoes', verbose_name='Reserva')
+    tipo = models.CharField('Tipo', max_length=16, choices=Tipo.choices)
+    mensagem = models.CharField('Mensagem', max_length=300)
+    criada_em = models.DateTimeField('Criada em', auto_now_add=True)
+    lida_em = models.DateTimeField('Vista em', null=True, blank=True)
+
+    class Meta:
+        ordering = ['-criada_em', '-pk']
+        verbose_name = 'Notificação'
+        verbose_name_plural = 'Notificações'
+        indexes = [models.Index(fields=['destinatario', 'lida_em'], name='notificacao_nao_lida_idx')]
+
+    def __str__(self):
+        return f'{self.get_tipo_display()} para {self.destinatario}'
+
+    @property
+    def cor(self):
+        """Cor do aviso: verde para boas notícias, vermelho para perdas, azul para o resto."""
+        return {'APROVADA': 'success', 'REGISTRADA': 'success', 'RECUSADA': 'danger', 'CANCELADA': 'danger'}.get(self.tipo, 'primary')

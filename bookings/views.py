@@ -1,15 +1,24 @@
+from datetime import time
+
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator
 from django.db import DatabaseError
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils import timezone
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_http_methods
 
+from core.forms import DataField
 from core.permissions import administrador_required
+from rooms.models import Interdicao, Sala
+
+from . import horarios
 from .forms import ReservaForm, SolicitacaoForm
-from .models import Reserva
+from .models import Notificacao, Reserva
 from .services import approve_request, cancel_booking, reject_request, request_booking, save_booking, withdraw_request
 
 
@@ -21,9 +30,14 @@ def visible_bookings(user):
     return queryset if user.is_administrador else queryset.filter(usuario=user)
 
 
+# Erros do modelo sobre início/término aparecem nos blocos, que é o que a pessoa escolheu.
+CAMPO_NA_TELA = {'horario_inicio': 'blocos', 'horario_fim': 'blocos'}
+
+
 def add_validation_errors(form, error):
     if hasattr(error, 'message_dict'):
         for field, errors in error.message_dict.items():
+            field = CAMPO_NA_TELA.get(field, field)
             form.add_error(field if field in form.fields else None, errors)
     else:
         form.add_error(None, error)
@@ -47,9 +61,29 @@ def booking_list(request):
 @require_http_methods(['GET'])
 def booking_detail(request, pk):
     booking = get_object_or_404(visible_bookings(request.user), pk=pk)
+    # Abrir a reserva conta como ter visto os avisos sobre ela.
+    booking.notificacoes.filter(destinatario=request.user, lida_em__isnull=True).update(lida_em=timezone.now())
     # A trilha identifica administradores; só eles a consultam (RNF-11).
     eventos = booking.eventos.select_related('responsavel') if request.user.is_administrador else []
     return render(request, 'bookings/booking_detail.html', {'booking': booking, 'eventos': eventos})
+
+
+def initial_from(request, booking=None):
+    """Valores iniciais: os da reserva em edição, ou os que vieram no link (?sala=&data=&horario_inicio=)."""
+    if booking is not None:
+        initial = {field: getattr(booking, field) for field in ('sala', 'usuario', 'data')}
+        return {**initial, **ReservaForm.initial_do_intervalo(booking.horario_inicio, booking.horario_fim)}
+    initial = {field: request.GET[field] for field in ('sala', 'data', 'turno') if field in request.GET}
+    if request.GET.getlist('blocos'):
+        initial['blocos'] = request.GET.getlist('blocos')
+    elif 'horario_inicio' in request.GET and 'horario_fim' in request.GET:
+        try:
+            inicio, fim = (time.fromisoformat(request.GET[key]) for key in ('horario_inicio', 'horario_fim'))
+        except ValueError:
+            pass
+        else:
+            initial.update(ReservaForm.initial_do_intervalo(inicio, fim))
+    return initial
 
 
 def edit_booking(request, booking=None):
@@ -59,14 +93,10 @@ def edit_booking(request, booking=None):
     if booking is not None and booking.status != 'ATIVA':
         messages.warning(request, 'Somente reservas ativas podem ser editadas. Aprove ou recuse a solicitação.')
         return redirect('bookings:booking_detail', pk=booking.pk)
-    if booking is None:
-        initial = {field: request.GET[field] for field in ('sala', 'data', 'horario_inicio', 'horario_fim') if field in request.GET}
-    else:
-        initial = {field: getattr(booking, field) for field in ('sala', 'usuario', 'data', 'horario_inicio', 'horario_fim')}
-    form = ReservaForm(request.POST if request.method == 'POST' else None, initial=initial)
+    form = ReservaForm(request.POST if request.method == 'POST' else None, initial=initial_from(request, booking))
     if request.method == 'POST' and form.is_valid():
         try:
-            saved = save_booking(actor=request.user, booking=booking, **form.cleaned_data)
+            saved = save_booking(actor=request.user, booking=booking, **form.dados_reserva())
         except ValidationError as error:
             add_validation_errors(form, error)
         except DatabaseError:
@@ -75,6 +105,33 @@ def edit_booking(request, booking=None):
             messages.success(request, f'Reserva #{saved.pk} {"atualizada" if booking else "registrada"} com sucesso.')
             return redirect('bookings:booking_detail', pk=saved.pk)
     return render(request, 'bookings/booking_form.html', {'form': form, 'booking': booking})
+
+
+@login_required
+@require_http_methods(['GET'])
+def block_occupancy(request):
+    """Blocos já ocupados de uma sala num dia, para o formulário marcar na tabela.
+
+    Mesma projeção pública da tela de disponibilidade: só horários, sem o responsável.
+    """
+    try:
+        sala = Sala.objects.get(pk=int(request.GET.get('sala', '')))
+        data = DataField().clean(request.GET.get('data', ''))  # aceita dd/mm/aaaa, como o campo da tela
+    except (ValueError, ValidationError, Sala.DoesNotExist):
+        return JsonResponse({'ocupados': []})
+    reservas = Reserva.objects.filter(sala=sala, data=data, status=Reserva.Status.ATIVA)
+    exceto = request.GET.get('exceto', '')
+    if exceto.isdigit() and request.user.is_administrador:
+        reservas = reservas.exclude(pk=int(exceto))  # a própria reserva em edição não bloqueia
+    interdicao = Interdicao.vigente(sala.pk, data)
+    if sala.situacao == Sala.Situacao.INDISPONIVEL or interdicao:
+        # Sala fechada nesse dia: todos os blocos indisponíveis, com o motivo da interdição.
+        aviso = f'Sala interditada {interdicao.periodo}: {interdicao.motivo}' if interdicao else 'Sala indisponível.'
+        return JsonResponse({'ocupados': [b.codigo for b in horarios.BLOCOS], 'sala_indisponivel': True, 'aviso': aviso})
+    return JsonResponse({
+        'ocupados': horarios.ocupados(reservas.values_list('horario_inicio', 'horario_fim')),
+        'sala_indisponivel': False,
+    })
 
 
 @administrador_required
@@ -95,7 +152,7 @@ def booking_cancel(request, pk):
     booking = get_object_or_404(Reserva.objects.select_related('sala', 'usuario'), pk=pk)
     if request.method == 'POST':
         try:
-            cancel_booking(actor=request.user, booking=booking)
+            cancel_booking(actor=request.user, booking=booking, motivo=request.POST.get('motivo', ''))
         except ValidationError as error:
             messages.error(request, ' '.join(error.messages))
         except DatabaseError:
@@ -113,11 +170,10 @@ def booking_request(request):
     if request.user.is_administrador:
         query = request.GET.urlencode()
         return redirect(reverse('bookings:booking_create') + (f'?{query}' if query else ''))
-    initial = {field: request.GET[field] for field in ('sala', 'data', 'horario_inicio', 'horario_fim') if field in request.GET}
-    form = SolicitacaoForm(request.POST if request.method == 'POST' else None, initial=initial)
+    form = SolicitacaoForm(request.POST if request.method == 'POST' else None, initial=initial_from(request))
     if request.method == 'POST' and form.is_valid():
         try:
-            saved = request_booking(actor=request.user, **form.cleaned_data)
+            saved = request_booking(actor=request.user, **form.dados_reserva())
         except ValidationError as error:
             add_validation_errors(form, error)
         except DatabaseError:
@@ -128,9 +184,9 @@ def booking_request(request):
     return render(request, 'bookings/booking_request.html', {'form': form})
 
 
-def _apply_decision(request, booking, action, success):
+def _apply_decision(request, booking, action, success, **extra):
     try:
-        action(actor=request.user, booking=booking)
+        action(actor=request.user, booking=booking, **extra)
     except ValidationError as error:
         messages.error(request, ' '.join(error.messages))
     except DatabaseError:
@@ -151,7 +207,7 @@ def booking_approve(request, pk):
 @require_http_methods(['POST'])
 def booking_reject(request, pk):
     booking = get_object_or_404(Reserva, pk=pk)
-    return _apply_decision(request, booking, reject_request, f'Solicitação #{booking.pk} recusada.')
+    return _apply_decision(request, booking, reject_request, f'Solicitação #{booking.pk} recusada.', motivo=request.POST.get('motivo', ''))
 
 
 @login_required
@@ -161,3 +217,35 @@ def booking_withdraw(request, pk):
     booking = get_object_or_404(visible_bookings(request.user), pk=pk)
     return _apply_decision(request, booking, withdraw_request, f'Solicitação #{booking.pk} retirada.')
 
+
+
+@login_required
+@require_http_methods(['GET'])
+def notification_list(request):
+    page = Paginator(request.user.notificacoes.select_related('reserva__sala'), 20).get_page(request.GET.get('page'))
+    return render(request, 'bookings/notification_list.html', {'page_obj': page})
+
+
+def _voltar(request):
+    destino = request.POST.get('next', '')
+    if url_has_allowed_host_and_scheme(destino, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+        return redirect(destino)
+    return redirect('bookings:notification_list')
+
+
+@login_required
+@require_http_methods(['POST'])
+def notification_dismiss(request, pk):
+    # Filtra pelo destinatário: o aviso de outra pessoa responde 404.
+    notificacao = get_object_or_404(Notificacao, pk=pk, destinatario=request.user)
+    if notificacao.lida_em is None:
+        notificacao.lida_em = timezone.now()
+        notificacao.save(update_fields=['lida_em'])
+    return _voltar(request)
+
+
+@login_required
+@require_http_methods(['POST'])
+def notification_dismiss_all(request):
+    request.user.notificacoes.filter(lida_em__isnull=True).update(lida_em=timezone.now())
+    return _voltar(request)

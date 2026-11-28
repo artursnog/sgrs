@@ -16,8 +16,8 @@ from django.test import Client, TestCase, TransactionTestCase
 from django.urls import reverse
 
 from rooms.models import Equipamento, Sala
-from .models import EventoReserva, Reserva
-from .services import approve_request, cancel_booking, reject_request, request_booking, save_booking, withdraw_request
+from .models import EventoReserva, Notificacao, Reserva
+from .services import approve_request, cancel_booking, encerrar_reservas_futuras, reject_request, request_booking, save_booking, withdraw_request
 
 
 class BookingFixtures:
@@ -39,8 +39,10 @@ class BookingFixtures:
     def create_booking(self, **overrides):
         return save_booking(actor=self.admin, **self.data(**overrides))
 
-    def post_data(self, **overrides):
-        result = {'sala': self.room.pk, 'usuario': self.user.pk, 'data': self.day.isoformat(), 'horario_inicio': '10:00', 'horario_fim': '11:00'}
+    def post_data(self, blocos='M4', **overrides):
+        """Dados do formulário; blocos='M3 M4' marca esses blocos (M4 = 09:55–10:50, sobrepõe a reserva padrão)."""
+        codigos = blocos.split()
+        result = {'sala': self.room.pk, 'usuario': self.user.pk, 'data': self.day.isoformat(), 'turno': codigos[0][0] if codigos else '', 'blocos': codigos}
         result.update(overrides)
         return result
 
@@ -238,7 +240,7 @@ class BookingViewsTests(BookingFixtures, TestCase):
     def test_ca05_conflict_returns_form_and_no_extra_booking(self):
         self.create_booking()
         self.client.force_login(self.admin)
-        response = self.client.post(reverse('bookings:booking_create'), self.post_data(usuario=self.other.pk, horario_inicio='10:30', horario_fim='11:30'))
+        response = self.client.post(reverse('bookings:booking_create'), self.post_data(usuario=self.other.pk))
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context['form'].errors)
         self.assertEqual(Reserva.objects.count(), 1)
@@ -246,7 +248,7 @@ class BookingViewsTests(BookingFixtures, TestCase):
     def test_ca06_user_conflict_returns_form_and_no_extra_booking(self):
         self.create_booking()
         self.client.force_login(self.admin)
-        response = self.client.post(reverse('bookings:booking_create'), self.post_data(sala=self.room2.pk, horario_inicio='10:30', horario_fim='11:30'))
+        response = self.client.post(reverse('bookings:booking_create'), self.post_data(sala=self.room2.pk))
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.context['form'].errors)
         self.assertEqual(Reserva.objects.count(), 1)
@@ -558,7 +560,7 @@ class BookingRequestTests(BookingFixtures, TestCase):
     def test_pedido_pendente_nao_ocupa_a_agenda(self):
         self.ask()
         self.client.force_login(self.other)
-        response = self.client.get(reverse('rooms:availability'), {'data': self.day.isoformat(), 'horario_inicio': '10:00', 'horario_fim': '11:00', 'sala': self.room.pk})
+        response = self.client.get(reverse('rooms:availability'), {'data': self.day.isoformat(), 'turno': 'M', 'sala': self.room.pk})
         self.assertEqual(response.context['resultados'][0]['status'], 'LIVRE')
         # Dois usuários podem pedir o mesmo horário; só um será aprovado.
         self.ask(actor=self.other)
@@ -645,7 +647,7 @@ class BookingRequestTests(BookingFixtures, TestCase):
 
     def test_http_erro_de_antecedencia_aparece_no_formulario(self):
         self.client.force_login(self.user)
-        data = self.post_data(data='2027-03-09', horario_inicio='12:00', horario_fim='13:00')
+        data = self.post_data(data='2027-03-09', blocos='T1')
         response = self.client.post(reverse('bookings:booking_request'), data)
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'pelo menos 12 horas de antecedência')
@@ -709,3 +711,417 @@ class BookingRequestTests(BookingFixtures, TestCase):
         self.assertContains(response, '<option value="PENDENTE" selected', html=False)
         self.assertEqual(len(response.context['bookings']), 1)
 
+
+class TimeBlockTests(BookingFixtures, TestCase):
+    """Escolha do horário pelos blocos da UFERSA (M1–M5, T1–T5, N1–N4)."""
+
+    def setUp(self):
+        self.make_fixtures()
+        patcher = patch('bookings.models.timezone.localtime', return_value=datetime(2026, 11, 28, 14, 34))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client.force_login(self.admin)
+
+    def criar(self, **kwargs):
+        return self.client.post(reverse('bookings:booking_create'), self.post_data(**kwargs))
+
+    def test_tabela_de_blocos_no_lugar_dos_campos_de_hora(self):
+        response = self.client.get(reverse('bookings:booking_create'))
+        self.assertNotContains(response, 'name="horario_inicio"')
+        self.assertContains(response, 'name="turno"')
+        for codigo in ('M1', 'M5', 'T1', 'T5', 'N1', 'N4'):
+            self.assertContains(response, f'value="{codigo}"')
+        self.assertContains(response, '09:55–10:50')
+
+    def test_blocos_seguidos_viram_um_intervalo(self):
+        self.criar(blocos='M3 M4 M5')
+        booking = Reserva.objects.get()
+        self.assertEqual((booking.horario_inicio, booking.horario_fim), (time(8, 50), time(11, 45)))
+        self.assertEqual(booking.horario_ufersa, 'M345')
+
+    def test_blocos_separados_sao_recusados(self):
+        response = self.criar(blocos='M1 M3')
+        self.assertContains(response, 'Selecione blocos seguidos')
+        self.assertEqual(Reserva.objects.count(), 0)
+
+    def test_blocos_de_turnos_diferentes_sao_recusados(self):
+        response = self.criar(blocos='M5 T1', turno='M')
+        self.assertContains(response, 'não pertencem ao turno escolhido')
+        self.assertEqual(Reserva.objects.count(), 0)
+
+    def test_sem_bloco_marcado(self):
+        response = self.criar(blocos='', turno='M')
+        self.assertContains(response, 'Selecione ao menos um bloco')
+        self.assertEqual(Reserva.objects.count(), 0)
+
+    def test_bloco_inexistente_e_recusado(self):
+        response = self.criar(blocos='M9')
+        self.assertTrue(response.context['form'].errors['blocos'])
+        self.assertEqual(Reserva.objects.count(), 0)
+
+    def test_inicio_que_ja_passou_aparece_nos_blocos(self):
+        # Hoje às 14:34: M5 (10:50) já passou; T5 (16:50) ainda não.
+        response = self.criar(data='2026-11-28', blocos='M5')
+        self.assertContains(response, 'O início da reserva já passou')
+        self.criar(data='2026-11-28', blocos='T5')
+        self.assertEqual(Reserva.objects.get().horario_ufersa, 'T5')
+
+    def test_conflito_com_reserva_fora_dos_blocos_e_detectado(self):
+        self.create_booking()  # 10:00–11:00, horário antigo que não segue os blocos
+        response = self.criar(usuario=self.other.pk, blocos='M5')  # 10:50–11:45
+        self.assertContains(response, 'A sala já possui reserva ativa de 10:00 a 11:00')
+        self.assertEqual(Reserva.objects.count(), 1)
+
+    def test_edicao_pre_seleciona_os_blocos_da_reserva(self):
+        self.criar(blocos='T2 T3')
+        response = self.client.get(reverse('bookings:booking_update', args=[Reserva.objects.get().pk]))
+        self.assertEqual(response.context['form'].initial['blocos'], ['T2', 'T3'])
+        self.assertContains(response, 'value="T2" id="id_blocos_T2" autocomplete="off" checked')
+
+    def test_link_com_horario_pre_seleciona_os_blocos(self):
+        url = reverse('bookings:booking_create') + '?data=2026-11-30&horario_inicio=13:00&horario_fim=14:50'
+        self.assertEqual(self.client.get(url).context['form'].initial['blocos'], ['T1', 'T2'])
+
+    def test_ocupacao_informa_blocos_ocupados_sem_dados_pessoais(self):
+        self.create_booking()  # 10:00–11:00 ocupa M4 e M5
+        response = self.client.get(reverse('bookings:block_occupancy'), {'sala': self.room.pk, 'data': '10/03/2027'})
+        self.assertEqual(response.json()['ocupados'], ['M4', 'M5'])
+        self.assertNotContains(response, self.user.email)
+
+    def test_ocupacao_ignora_a_propria_reserva_em_edicao(self):
+        booking = self.create_booking()
+        response = self.client.get(reverse('bookings:block_occupancy'), {'sala': self.room.pk, 'data': '2027-03-10', 'exceto': booking.pk})
+        self.assertEqual(response.json()['ocupados'], [])
+
+    def test_ocupacao_exige_login(self):
+        self.client.logout()
+        self.assertEqual(self.client.get(reverse('bookings:block_occupancy')).status_code, 302)
+
+
+class DateFormatTests(BookingFixtures, TestCase):
+    """Data sempre em dd/mm/aaaa, independente do idioma do navegador."""
+
+    def setUp(self):
+        self.make_fixtures()
+        patcher = patch('bookings.models.timezone.localtime', return_value=datetime(2026, 11, 28, 14, 34))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client.force_login(self.admin)
+
+    def test_campos_de_data_nao_usam_o_formato_do_navegador(self):
+        for url in (reverse('bookings:booking_create'), reverse('rooms:availability')):
+            response = self.client.get(url)
+            self.assertNotContains(response, 'type="date"')
+            self.assertContains(response, 'placeholder="dd/mm/aaaa"')
+
+    def test_aceita_data_com_barras_sem_barras_e_iso(self):
+        for data, bloco in (('30/11/2026', 'M1'), ('30112026', 'M2'), ('2026-11-30', 'M3')):
+            self.client.post(reverse('bookings:booking_create'), self.post_data(data=data, blocos=bloco))
+        self.assertEqual(set(Reserva.objects.values_list('data', flat=True)), {date(2026, 11, 30)})
+        self.assertEqual(Reserva.objects.count(), 3)
+
+    def test_data_no_formato_americano_e_recusada_com_mensagem_clara(self):
+        response = self.client.post(reverse('bookings:booking_create'), self.post_data(data='11/30/2026'))
+        self.assertContains(response, 'formato dd/mm/aaaa')
+        self.assertEqual(Reserva.objects.count(), 0)
+
+    def test_data_iso_vinda_do_link_aparece_como_dd_mm_aaaa(self):
+        response = self.client.get(reverse('bookings:booking_create') + '?data=2026-11-30')
+        self.assertContains(response, 'value="30/11/2026"')
+
+
+class NotificationTests(BookingFixtures, TestCase):
+    """O usuário é avisado no sistema quando algo acontece com a reserva dele."""
+
+    def setUp(self):
+        self.make_fixtures()
+        patcher = patch('bookings.services.timezone.localtime', return_value=datetime(2027, 3, 9, 8, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ask(self, **overrides):
+        data = self.data(**overrides)
+        data.pop('usuario')
+        return request_booking(actor=self.user, **data)
+
+    def avisos(self, user):
+        return list(Notificacao.objects.filter(destinatario=user).values_list('tipo', flat=True))
+
+    def test_aprovacao_avisa_o_solicitante(self):
+        booking = self.ask()
+        approve_request(actor=self.admin, booking=booking)
+        self.assertEqual(self.avisos(self.user), ['APROVADA'])
+        self.assertIn('foi aprovada', Notificacao.objects.get(destinatario=self.user).mensagem)
+
+    def test_recusa_avisa_o_solicitante(self):
+        reject_request(actor=self.admin, booking=self.ask())
+        self.assertEqual(self.avisos(self.user), ['RECUSADA'])
+
+    def test_novo_pedido_avisa_os_administradores_ativos(self):
+        self.admin2.esta_ativo = False
+        self.admin2.save()
+        self.ask()
+        self.assertEqual(self.avisos(self.admin), ['NOVA_SOLICITACAO'])
+        self.assertEqual(self.avisos(self.admin2), [])
+        self.assertEqual(self.avisos(self.user), [])
+
+    def test_reserva_registrada_alterada_e_cancelada_pela_administracao(self):
+        booking = self.create_booking()
+        save_booking(actor=self.admin, booking=booking, **self.data(horario_fim=time(12)))
+        cancel_booking(actor=self.admin, booking=booking)
+        self.assertEqual(sorted(self.avisos(self.user)), ['ALTERADA', 'CANCELADA', 'REGISTRADA'])
+
+    def test_desistencia_propria_nao_gera_aviso(self):
+        withdraw_request(actor=self.user, booking=self.ask())
+        self.assertEqual(self.avisos(self.user), [])
+
+    def test_painel_mostra_e_fechar_esconde(self):
+        approve_request(actor=self.admin, booking=self.ask())
+        self.client.force_login(self.user)
+        home = reverse('rooms:availability')
+        self.assertContains(self.client.get(home), 'Solicitação aprovada')
+        notificacao = Notificacao.objects.get(destinatario=self.user)
+        response = self.client.post(reverse('bookings:notification_dismiss', args=[notificacao.pk]), {'next': home})
+        self.assertRedirects(response, home, fetch_redirect_response=False)
+        self.assertNotContains(self.client.get(home), 'Solicitação aprovada')
+        # Continua no histórico, marcada como vista.
+        self.assertContains(self.client.get(reverse('bookings:notification_list')), 'vista em')
+
+    def test_abrir_a_reserva_marca_o_aviso_como_visto(self):
+        booking = self.ask()
+        approve_request(actor=self.admin, booking=booking)
+        self.client.force_login(self.user)
+        self.client.get(reverse('bookings:booking_detail', args=[booking.pk]))
+        self.assertIsNotNone(Notificacao.objects.get(destinatario=self.user).lida_em)
+
+    def test_marcar_todas_e_contador_do_menu(self):
+        approve_request(actor=self.admin, booking=self.ask())
+        reject_request(actor=self.admin, booking=self.ask(horario_inicio=time(14), horario_fim=time(15)))
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(reverse('bookings:notification_list')).context['notificacoes_total'], 2)
+        self.client.post(reverse('bookings:notification_dismiss_all'))
+        self.assertEqual(self.client.get(reverse('bookings:notification_list')).context['notificacoes_total'], 0)
+
+    def test_nao_fecha_aviso_de_outra_pessoa(self):
+        approve_request(actor=self.admin, booking=self.ask())
+        self.client.force_login(self.other)
+        notificacao = Notificacao.objects.get(destinatario=self.user)
+        self.assertEqual(self.client.post(reverse('bookings:notification_dismiss', args=[notificacao.pk])).status_code, 404)
+        self.assertIsNone(Notificacao.objects.get(pk=notificacao.pk).lida_em)
+
+    def test_next_externo_e_ignorado(self):
+        approve_request(actor=self.admin, booking=self.ask())
+        self.client.force_login(self.user)
+        notificacao = Notificacao.objects.get(destinatario=self.user)
+        response = self.client.post(reverse('bookings:notification_dismiss', args=[notificacao.pk]), {'next': 'https://evil.example/'})
+        self.assertRedirects(response, reverse('bookings:notification_list'), fetch_redirect_response=False)
+
+
+class OrphanBookingTests(BookingFixtures, TestCase):
+    """Sala indisponível, interditada ou conta desativada: confirmação, motivo e só o período afetado."""
+
+    def setUp(self):
+        self.make_fixtures()
+        # Agora: 10/03/2027 12:00. Manhã de hoje já começou; tarde e dias seguintes são futuros.
+        for alvo in ('bookings.services.timezone.localtime', 'rooms.models.timezone.localdate', 'rooms.views.timezone.localdate'):
+            valor = datetime(2027, 3, 10, 12, 0) if alvo.endswith('localtime') else date(2027, 3, 10)
+            patcher = patch(alvo, return_value=valor)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        # Já começou: criada direto no banco, pois o sistema não aceita registrar no passado.
+        self.passada = Reserva.objects.create(sala=self.room, usuario=self.user, criada_por=self.admin, data=self.day, horario_inicio=time(8), horario_fim=time(9))
+        self.futura = self.create_booking(horario_inicio=time(14), horario_fim=time(15))
+        self.amanha = self.create_booking(data=date(2027, 3, 11))
+        self.semestre = self.create_booking(data=date(2027, 6, 30))
+        self.outra_sala = self.create_booking(sala=self.room2, usuario=self.other, data=date(2027, 3, 11))
+        self.pedido = Reserva.objects.create(sala=self.room, usuario=self.other, criada_por=self.other, data=date(2027, 3, 12), horario_inicio=time(10), horario_fim=time(11), status='PENDENTE')
+        Notificacao.objects.all().delete()
+        self.client.force_login(self.admin)
+
+    def status(self, *bookings):
+        for booking in bookings:
+            booking.refresh_from_db()
+        return [booking.status for booking in bookings]
+
+    def editar_sala(self, situacao, **extra):
+        dados = {'nome': self.room.nome, 'bloco': 'A', 'capacidade': 30, 'descricao': '', 'situacao': situacao, **extra}
+        return self.client.post(reverse('rooms:room_update', args=[self.room.pk]), dados, follow=True)
+
+    def desativar(self, **extra):
+        dados = {'nome': self.user.nome, 'email': self.user.email, 'tipo_perfil': 'COMUM', 'password1': '', 'password2': '', **extra}
+        return self.client.post(reverse('accounts:user_update', args=[self.user.pk]), dados, follow=True)
+
+    # ----- sala indisponível (tempo indeterminado) -----
+    def test_sala_indisponivel_primeiro_lista_e_nao_muda_nada(self):
+        response = self.editar_sala('INDISPONIVEL')
+        self.assertContains(response, 'Esta mudança cancela 4 reserva(s)')
+        self.assertContains(response, 'Responsável B')  # o pedido pendente aparece na lista
+        self.assertContains(response, 'Informe o motivo')
+        # Rótulos trocados no clean() precisam chegar à tela (o BoundField guarda o antigo).
+        self.assertContains(response, 'Confirmo o cancelamento das 4 reserva(s)')
+        self.assertContains(response, 'Motivo (enviado aos responsáveis)')
+        self.room.refresh_from_db()
+        self.assertEqual(self.room.situacao, 'DISPONIVEL')
+        self.assertEqual(self.status(self.futura, self.pedido), ['ATIVA', 'PENDENTE'])
+
+    def test_sala_indisponivel_sem_motivo_nao_confirma(self):
+        self.editar_sala('INDISPONIVEL', confirmar_encerramento='on')
+        self.assertEqual(self.status(self.futura), ['ATIVA'])
+
+    def test_sala_indisponivel_confirmada_encerra_so_o_futuro_da_sala(self):
+        response = self.editar_sala('INDISPONIVEL', confirmar_encerramento='on', motivo_encerramento='Reforma do telhado')
+        self.assertContains(response, '4 reserva(s) futura(s) foram encerradas')
+        self.assertEqual(self.status(self.passada, self.futura, self.amanha, self.semestre, self.pedido, self.outra_sala),
+                         ['ATIVA', 'CANCELADA', 'CANCELADA', 'CANCELADA', 'RECUSADA', 'ATIVA'])
+        evento = self.futura.eventos.last()
+        self.assertEqual((evento.operacao, evento.responsavel, evento.detalhes), ('CANCELAMENTO', self.admin, {'motivo': 'sala indisponível — Reforma do telhado'}))
+        self.assertEqual(self.futura.motivo_encerramento, 'sala indisponível — Reforma do telhado')
+        avisos = Notificacao.objects.filter(destinatario=self.user)
+        self.assertEqual(avisos.count(), 3)
+        self.assertIn('Motivo: sala indisponível — Reforma do telhado.', avisos.first().mensagem)
+
+    def test_editar_sala_sem_mudar_situacao_nao_pede_confirmacao(self):
+        response = self.editar_sala('DISPONIVEL')
+        self.assertNotContains(response, 'Esta mudança cancela')
+        self.assertEqual(self.status(self.futura), ['ATIVA'])
+
+    # ----- interdição por período -----
+    def interditar(self, inicio, fim, **extra):
+        dados = {'data_inicio': inicio, 'data_fim': fim, 'motivo': 'Manutenção do ar-condicionado', **extra}
+        return self.client.post(reverse('rooms:room_block', args=[self.room.pk]), dados, follow=True)
+
+    def test_interdicao_de_uma_semana_preserva_o_resto_do_semestre(self):
+        response = self.interditar('11/03/2027', '17/03/2027')
+        self.assertContains(response, 'Esta mudança cancela 2 reserva(s)')
+        self.assertEqual(self.status(self.amanha, self.pedido), ['ATIVA', 'PENDENTE'])  # ainda não confirmou
+        response = self.interditar('11/03/2027', '17/03/2027', confirmar_encerramento='on')
+        self.assertContains(response, 'Sala interditada de 11/03/2027 a 17/03/2027. 2 reserva(s)')
+        self.assertEqual(self.status(self.futura, self.amanha, self.pedido, self.semestre, self.outra_sala),
+                         ['ATIVA', 'CANCELADA', 'RECUSADA', 'ATIVA', 'ATIVA'])
+        self.room.refresh_from_db()
+        self.assertEqual(self.room.situacao, 'DISPONIVEL')
+        aviso = Notificacao.objects.get(destinatario=self.user)
+        self.assertIn('Motivo: sala interditada de 11/03/2027 a 17/03/2027 — Manutenção do ar-condicionado.', aviso.mensagem)
+
+    def test_interdicao_sem_reservas_no_periodo_nao_pede_confirmacao(self):
+        response = self.interditar('20/03/2027', '25/03/2027')
+        self.assertContains(response, 'Sala interditada de 20/03/2027 a 25/03/2027.')
+        self.assertEqual(self.room.interdicoes.count(), 1)
+
+    def test_sala_interditada_recusa_reserva_nova_no_periodo(self):
+        self.interditar('20/03/2027', '25/03/2027')
+        with self.assertRaises(ValidationError) as ctx:
+            self.create_booking(data=date(2027, 3, 22))
+        self.assertIn('interditada de 20/03/2027 a 25/03/2027', str(ctx.exception))
+        self.create_booking(data=date(2027, 3, 26))  # fora do período, normal
+
+    def test_interdicao_aparece_na_agenda_e_na_tabela_de_blocos(self):
+        self.interditar('20/03/2027', '25/03/2027')
+        response = self.client.get(reverse('rooms:availability'), {'data': '22/03/2027', 'turno': 'M', 'sala': self.room.pk})
+        item = response.context['resultados'][0]
+        self.assertEqual(item['status'], 'INDISPONIVEL')
+        self.assertContains(response, 'Manutenção do ar-condicionado')
+        ocupacao = self.client.get(reverse('bookings:block_occupancy'), {'sala': self.room.pk, 'data': '22/03/2027'}).json()
+        self.assertEqual((len(ocupacao['ocupados']), ocupacao['sala_indisponivel']), (14, True))
+
+    def test_interdicao_invalida(self):
+        response = self.interditar('25/03/2027', '20/03/2027')
+        self.assertContains(response, 'O último dia não pode ser antes do primeiro')
+        response = self.interditar('01/03/2027', '05/03/2027')
+        self.assertContains(response, 'não pode começar no passado')
+        self.assertEqual(self.room.interdicoes.count(), 0)
+
+    def test_encerrar_interdicao_libera_os_dias(self):
+        self.interditar('20/03/2027', '25/03/2027')
+        interdicao = self.room.interdicoes.get()
+        self.client.post(reverse('rooms:room_unblock', args=[interdicao.pk]))
+        self.create_booking(data=date(2027, 3, 22))
+
+    def test_usuario_comum_nao_interdita(self):
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.get(reverse('rooms:room_block', args=[self.room.pk])).status_code, 403)
+
+    # ----- conta desativada -----
+    def test_usuario_desativado_pede_confirmacao_e_encerra_so_o_futuro_dele(self):
+        response = self.desativar()
+        self.assertContains(response, 'Esta mudança cancela 3 reserva(s)')
+        self.assertNotContains(response, 'Informe o motivo')  # motivo fixo
+        self.user.refresh_from_db()
+        self.assertTrue(self.user.esta_ativo)
+        response = self.desativar(confirmar_encerramento='on')
+        self.assertContains(response, '3 reserva(s) futura(s) desta conta foram encerradas')
+        self.assertEqual(self.status(self.passada, self.futura, self.amanha, self.semestre, self.outra_sala, self.pedido),
+                         ['ATIVA', 'CANCELADA', 'CANCELADA', 'CANCELADA', 'ATIVA', 'PENDENTE'])
+        self.assertEqual(self.futura.eventos.last().detalhes, {'motivo': 'conta do responsável desativada.'})
+
+    def test_horario_liberado_pode_ser_reservado_de_novo(self):
+        encerrar_reservas_futuras(actor=self.admin, usuario=self.user, motivo='teste')
+        self.create_booking(usuario=self.other, horario_inicio=time(14), horario_fim=time(15))
+        self.assertEqual(Reserva.objects.filter(status='ATIVA', data=self.day, horario_inicio=time(14)).count(), 1)
+
+
+class ReasonTests(BookingFixtures, TestCase):
+    """Motivo do cancelamento e da recusa chega ao responsável."""
+
+    def setUp(self):
+        self.make_fixtures()
+        patcher = patch('bookings.services.timezone.localtime', return_value=datetime(2027, 3, 9, 8, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client.force_login(self.admin)
+
+    def test_cancelamento_com_motivo(self):
+        booking = self.create_booking()
+        self.client.post(reverse('bookings:booking_cancel', args=[booking.pk]), {'motivo': 'Sala cedida para a colação de grau'})
+        booking.refresh_from_db()
+        self.assertEqual(booking.motivo_encerramento, 'Sala cedida para a colação de grau')
+        self.assertIn('Motivo: Sala cedida para a colação de grau.', Notificacao.objects.get(tipo='CANCELADA').mensagem)
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse('bookings:booking_detail', args=[booking.pk])), 'Motivo do cancelamento')
+
+    def test_recusa_com_motivo(self):
+        data = self.data()
+        data.pop('usuario')
+        booking = request_booking(actor=self.user, **data)
+        self.client.post(reverse('bookings:booking_reject', args=[booking.pk]), {'motivo': 'Laboratório reservado para prova'})
+        self.assertIn('Motivo: Laboratório reservado para prova.', Notificacao.objects.get(tipo='RECUSADA').mensagem)
+        booking.refresh_from_db()
+        self.assertEqual(booking.motivo_encerramento, 'Laboratório reservado para prova')
+
+    def test_sem_motivo_a_mensagem_continua_clara(self):
+        booking = self.create_booking()
+        self.client.post(reverse('bookings:booking_cancel', args=[booking.pk]))
+        mensagem = Notificacao.objects.get(tipo='CANCELADA').mensagem
+        self.assertNotIn('Motivo', mensagem)
+        self.assertEqual(booking.eventos.last().detalhes, {})
+
+
+class DisplayTests(BookingFixtures, TestCase):
+    """Datas legíveis no histórico e calendário nos campos de data."""
+
+    def setUp(self):
+        self.make_fixtures()
+        self.client.force_login(self.admin)
+
+    def test_historico_mostra_data_em_dd_mm_aaaa_e_na_ordem_dos_campos(self):
+        booking = self.create_booking()
+        save_booking(actor=self.admin, booking=booking, **self.data(data=date(2027, 3, 12)))
+        criacao, alteracao = booking.eventos.all()
+        self.assertEqual(criacao.linhas[0], 'Sala: Laboratório 1 · Bloco A')
+        self.assertIn('Data: 10/03/2027', criacao.linhas)
+        self.assertEqual(alteracao.linhas, ['Data: 10/03/2027 → 12/03/2027'])
+        self.assertContains(self.client.get(reverse('bookings:booking_detail', args=[booking.pk])), 'Data: 10/03/2027')
+
+    def test_campos_de_data_ligam_o_calendario(self):
+        for url in (reverse('bookings:booking_create'), reverse('rooms:availability'), reverse('rooms:room_block', args=[self.room.pk])):
+            response = self.client.get(url)
+            self.assertContains(response, 'data-calendario')
+            self.assertContains(response, 'core/calendario.js')
+            self.assertContains(response, 'core/vendor/flatpickr/flatpickr.min.js')
+            self.assertContains(response, 'core/vendor/flatpickr/l10n/pt.js')
+
+    def test_calendario_apaga_dias_passados_so_onde_faz_sentido(self):
+        with patch('bookings.forms.timezone.localdate', return_value=date(2027, 3, 9)):
+            self.assertContains(self.client.get(reverse('bookings:booking_create')), 'data-min="2027-03-09"')
+        # Na consulta de disponibilidade dá para olhar dias passados.
+        self.assertNotContains(self.client.get(reverse('rooms:availability')), 'data-min')
