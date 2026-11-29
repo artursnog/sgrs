@@ -47,12 +47,45 @@ def add_validation_errors(form, error):
 @require_http_methods(['GET'])
 def booking_list(request):
     queryset = visible_bookings(request.user).order_by('-data', '-horario_inicio', '-pk')
+    
+    # Captura dos filtros da URL
     selected_status = request.GET.get('status', '')
+    selected_data = request.GET.get('data', '')
+    selected_sala = request.GET.get('sala', '')
+    selected_responsavel = request.GET.get('responsavel', '').strip()
+
     if selected_status in Reserva.Status.values:
         queryset = queryset.filter(status=selected_status)
+    
+    if selected_data:
+        try:
+            data_filtrada = DataField().clean(selected_data)
+            queryset = queryset.filter(data=data_filtrada)
+        except ValidationError:
+            pass
+
+    if selected_sala.isdigit():
+        queryset = queryset.filter(sala_id=int(selected_sala))
+
+    if selected_responsavel and request.user.is_administrador:
+        queryset = queryset.filter(usuario__nome__icontains=selected_responsavel)
+
     page = Paginator(queryset, 20).get_page(request.GET.get('page'))
+    
+    # Monta a querystring sem o parâmetro 'page' para manter os filtros na paginação
+    query_params = request.GET.copy()
+    query_params.pop('page', None)
+
     return render(request, 'bookings/booking_list.html', {
-        'bookings': page, 'page_obj': page, 'selected_status': selected_status, 'status_choices': Reserva.Status.choices,
+        'bookings': page,
+        'page_obj': page,
+        'selected_status': selected_status,
+        'selected_data': selected_data,
+        'selected_sala': selected_sala,
+        'selected_responsavel': selected_responsavel,
+        'salas': Sala.objects.order_by('bloco', 'nome'),
+        'status_choices': Reserva.Status.choices,
+        'filter_querystring': query_params.urlencode(),
         'pending_count': Reserva.objects.filter(status='PENDENTE').count() if request.user.is_administrador else 0,
     })
 
@@ -94,6 +127,9 @@ def edit_booking(request, booking=None):
         messages.warning(request, 'Somente reservas ativas podem ser editadas. Aprove ou recuse a solicitação.')
         return redirect('bookings:booking_detail', pk=booking.pk)
     form = ReservaForm(request.POST if request.method == 'POST' else None, initial=initial_from(request, booking))
+    if booking is not None:
+        form.fields.pop('repetir_semanalmente', None)
+        form.fields.pop('data_fim_repeticao', None)
     if request.method == 'POST' and form.is_valid():
         try:
             saved = save_booking(actor=request.user, booking=booking, **form.dados_reserva())

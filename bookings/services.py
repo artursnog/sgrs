@@ -72,50 +72,92 @@ def _com_motivo(texto, motivo):
 
 
 def save_booking(*, actor, booking=None, **data):
+    repetir = bool(data.pop('repetir_semanalmente', False))
+    data_fim_repeticao = data.pop('data_fim_repeticao', None)
     allowed = {'sala', 'usuario', 'data', 'horario_inicio', 'horario_fim'}
     if set(data) - allowed:
         raise ValidationError('Foram informados campos não permitidos.')
     try:
         with transaction.atomic():
             _lock_booking_writes()
-            # Em alterações, ler a versão atual impede reativação por uma tela antiga.
-            current = Reserva.objects.select_for_update().get(pk=booking.pk) if booking else Reserva(criada_por=actor)
-            beneficiary_id = data.get('usuario', current.usuario if current.usuario_id else None)
+            # Edição de reserva única existente
+            if booking is not None:
+                current = Reserva.objects.select_for_update().get(pk=booking.pk)
+                beneficiary_id = data.get('usuario', current.usuario if current.usuario_id else None)
+                if beneficiary_id is None:
+                    raise ValidationError('Informe o responsável.')
+                beneficiary = _lock_actor_and_beneficiary(actor, beneficiary_id.pk)
+                if current.status == Reserva.Status.CANCELADA:
+                    raise ValidationError('Reservas canceladas são preservadas como histórico e não podem ser alteradas.')
+                if current.status != Reserva.Status.ATIVA:
+                    raise ValidationError('Somente reservas ativas podem ser alteradas. Aprove ou recuse a solicitação.')
+                before = _snapshot(current)
+                dono_anterior = current.usuario
+                for field, value in data.items():
+                    setattr(current, field, value)
+                current.usuario = beneficiary
+                if not current.sala_id:
+                    raise ValidationError('Informe a sala.')
+                current.sala = Sala.objects.select_for_update().get(pk=current.sala_id)
+                current.full_clean()
+                current.save()
+                after = _snapshot(current)
+                detalhes = {k: {'de': before[k], 'para': after[k]} for k in after if before[k] != after[k]}
+                EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=EventoReserva.Operacao.ALTERACAO, detalhes=detalhes)
+                T = Notificacao.Tipo
+                if dono_anterior != current.usuario:
+                    _notificar(dono_anterior, current, T.RESERVA_CANCELADA, f'A reserva #{current.pk} foi transferida para outra pessoa e não está mais em seu nome.')
+                if current.usuario != actor and dono_anterior != current.usuario:
+                    _notificar(current.usuario, current, T.RESERVA_REGISTRADA, f'A administração registrou uma reserva para você: {_descricao(current)}.')
+                elif current.usuario != actor and detalhes:
+                    _notificar(current.usuario, current, T.RESERVA_ALTERADA, f'Sua reserva #{current.pk} foi alterada: {_descricao(current)}.')
+                return current
+
+            # Criação de nova reserva (única ou recorrente semanal)
+            beneficiary_id = data.get('usuario')
             if beneficiary_id is None:
                 raise ValidationError('Informe o responsável.')
             beneficiary = _lock_actor_and_beneficiary(actor, beneficiary_id.pk)
-            if current.pk and current.status == Reserva.Status.CANCELADA:
-                raise ValidationError('Reservas canceladas são preservadas como histórico e não podem ser alteradas.')
-            if current.pk and current.status != Reserva.Status.ATIVA:
-                raise ValidationError('Somente reservas ativas podem ser alteradas. Aprove ou recuse a solicitação.')
-            before = _snapshot(current) if current.pk else None
-            dono_anterior = current.usuario if current.pk else None
-            for field, value in data.items():
-                setattr(current, field, value)
-            current.usuario = beneficiary
-            if not current.sala_id:
+            sala_id = data['sala'].pk if data.get('sala') else None
+            if not sala_id:
                 raise ValidationError('Informe a sala.')
-            current.sala = Sala.objects.select_for_update().get(pk=current.sala_id)
-            current.full_clean()
-            current.save()
-            # Mesma transação da reserva: não existe reserva sem evento nem evento sem reserva.
-            after = _snapshot(current)
-            if before is None:
-                operacao, detalhes = EventoReserva.Operacao.CRIACAO, after
-            else:
-                operacao = EventoReserva.Operacao.ALTERACAO
-                detalhes = {k: {'de': before[k], 'para': after[k]} for k in after if before[k] != after[k]}
-            EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=operacao, detalhes=detalhes)
-            T = Notificacao.Tipo
-            if dono_anterior is not None and dono_anterior != current.usuario:
-                _notificar(dono_anterior, current, T.RESERVA_CANCELADA, f'A reserva #{current.pk} foi transferida para outra pessoa e não está mais em seu nome.')
-            if current.usuario != actor and (before is None or dono_anterior != current.usuario):
-                _notificar(current.usuario, current, T.RESERVA_REGISTRADA, f'A administração registrou uma reserva para você: {_descricao(current)}.')
-            elif current.usuario != actor and detalhes:
-                _notificar(current.usuario, current, T.RESERVA_ALTERADA, f'Sua reserva #{current.pk} foi alterada: {_descricao(current)}.')
-            return current
+            sala = Sala.objects.select_for_update().get(pk=sala_id)
+
+            data_inicial = data['data']
+            datas = [data_inicial]
+            if repetir and data_fim_repeticao:
+                proxima = data_inicial + timedelta(days=7)
+                while proxima <= data_fim_repeticao:
+                    datas.append(proxima)
+                    proxima += timedelta(days=7)
+
+            criadas = []
+            for dt in datas:
+                nova = Reserva(
+                    criada_por=actor,
+                    sala=sala,
+                    usuario=beneficiary,
+                    data=dt,
+                    horario_inicio=data['horario_inicio'],
+                    horario_fim=data['horario_fim'],
+                )
+                try:
+                    nova.full_clean()
+                except ValidationError as err:
+                    if len(datas) > 1:
+                        raise ValidationError(f'Conflito na data {dt:%d/%m/%Y}: {" ".join(err.messages)}')
+                    raise
+                nova.save()
+                EventoReserva.objects.create(reserva=nova, responsavel=actor, operacao=EventoReserva.Operacao.CRIACAO, detalhes=_snapshot(nova))
+                criadas.append(nova)
+
+            if beneficiary != actor:
+                if len(criadas) == 1:
+                    _notificar(beneficiary, criadas[0], Notificacao.Tipo.RESERVA_REGISTRADA, f'A administração registrou uma reserva para você: {_descricao(criadas[0])}.')
+                else:
+                    _notificar(beneficiary, criadas[0], Notificacao.Tipo.RESERVA_REGISTRADA, f'A administração registrou {len(criadas)} reservas semanais para você na sala {sala.nome} de {datas[0]:%d/%m/%Y} a {datas[-1]:%d/%m/%Y}.')
+            return criadas[0]
     except IntegrityError as exc:
-        # Fora do bloco atomic: o rollback já ocorreu, sem transação quebrada na view.
         raise _translate_integrity_error(exc) from exc
 
 
