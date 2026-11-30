@@ -57,12 +57,12 @@ def booking_list(request):
     if selected_status in Reserva.Status.values:
         queryset = queryset.filter(status=selected_status)
     
+    data_invalida = False
     if selected_data:
         try:
-            data_filtrada = DataField().clean(selected_data)
-            queryset = queryset.filter(data=data_filtrada)
+            queryset = queryset.filter(data=DataField().clean(selected_data))
         except ValidationError:
-            pass
+            data_invalida = True  # avisa na tela em vez de ignorar em silêncio
 
     if selected_sala.isdigit():
         queryset = queryset.filter(sala_id=int(selected_sala))
@@ -83,6 +83,7 @@ def booking_list(request):
         'selected_data': selected_data,
         'selected_sala': selected_sala,
         'selected_responsavel': selected_responsavel,
+        'data_invalida': data_invalida,
         'salas': Sala.objects.order_by('bloco', 'nome'),
         'status_choices': Reserva.Status.choices,
         'filter_querystring': query_params.urlencode(),
@@ -138,7 +139,11 @@ def edit_booking(request, booking=None):
         except DatabaseError:
             form.add_error(None, TEMPORARY_ERROR)
         else:
-            messages.success(request, f'Reserva #{saved.pk} {"atualizada" if booking else "registrada"} com sucesso.')
+            total = getattr(saved, 'total_da_serie', 1)
+            if total > 1:
+                messages.success(request, f'{total} reservas semanais registradas com sucesso. Esta é a primeira (#{saved.pk}).')
+            else:
+                messages.success(request, f'Reserva #{saved.pk} {"atualizada" if booking else "registrada"} com sucesso.')
             return redirect('bookings:booking_detail', pk=saved.pk)
     return render(request, 'bookings/booking_form.html', {'form': form, 'booking': booking})
 

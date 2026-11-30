@@ -6,4 +6,7 @@
 {% endblock %}
 {% block scripts %}<script src="{% static 'bookings/blocos.js' %}" data-url="{% url 'bookings:block_occupancy' %}" data-exceto="{{ booking.pk|default:'' }}"></script><script>
 (function(){const select=document.getElementById('id_sala');const link=document.getElementById('room-detail-link');const hint=document.getElementById('room-detail-hint');const template="{% url 'rooms:room_detail' 999999999 %}";function refresh(){const selected=select.value;link.classList.toggle('d-none',!selected);hint.classList.toggle('d-none',!!selected);if(selected){link.href=template.replace('999999999',encodeURIComponent(selected));link.target='_blank';link.rel='noopener';}}select.addEventListener('change',refresh);refresh();})();
+
+// "Repetir até" só aparece com a caixa marcada; sem JavaScript, os dois campos ficam visíveis.
+(function(){const caixa=document.getElementById('id_repetir_semanalmente');const ate=document.getElementById('id_data_fim_repeticao');if(!caixa||!ate)return;const bloco=ate.closest('.mb-3');function atualizar(){bloco.hidden=!caixa.checked;}caixa.addEventListener('change',atualizar);atualizar();})();
 </script>{% endblock %}

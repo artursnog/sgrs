@@ -156,6 +156,8 @@ def save_booking(*, actor, booking=None, **data):
                     _notificar(beneficiary, criadas[0], Notificacao.Tipo.RESERVA_REGISTRADA, f'A administração registrou uma reserva para você: {_descricao(criadas[0])}.')
                 else:
                     _notificar(beneficiary, criadas[0], Notificacao.Tipo.RESERVA_REGISTRADA, f'A administração registrou {len(criadas)} reservas semanais para você na sala {sala.nome} de {datas[0]:%d/%m/%Y} a {datas[-1]:%d/%m/%Y}.')
+            # A primeira reserva representa a série; a view usa o total na mensagem.
+            criadas[0].total_da_serie = len(criadas)
             return criadas[0]
     except IntegrityError as exc:
         raise _translate_integrity_error(exc) from exc

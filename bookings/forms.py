@@ -44,6 +44,12 @@ class ReservaForm(BootstrapFormMixin, forms.Form):
         help_text='Marque os blocos seguidos que a reserva vai ocupar.',
         error_messages={'required': 'Selecione ao menos um bloco de horário.'},
     )
+    # Só na criação pelo administrador; a edição e a solicitação removem estes campos.
+    repetir_semanalmente = forms.BooleanField(label='Repetir toda semana', required=False)
+    data_fim_repeticao = DataField(
+        label='Repetir até', required=False,
+        help_text='Último dia em que a reserva pode se repetir, no mesmo dia da semana e nos mesmos blocos.',
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -54,6 +60,7 @@ class ReservaForm(BootstrapFormMixin, forms.Form):
         self.fields['data'].initial = timezone.localdate
         # Só ajuda o calendário a apagar dias passados; quem decide é o servidor (Reserva.clean).
         self.fields['data'].widget.attrs['data-min'] = timezone.localdate().isoformat()
+        self.fields['data_fim_repeticao'].widget.attrs['data-min'] = timezone.localdate().isoformat()
 
     @staticmethod
     def initial_do_intervalo(inicio, fim):
@@ -81,9 +88,23 @@ class ReservaForm(BootstrapFormMixin, forms.Form):
             self.add_error('data' if campo == 'data' else 'blocos', INICIO_JA_PASSOU)
         return cleaned
 
+    def clean_data_fim_repeticao(self):
+        fim = self.cleaned_data.get('data_fim_repeticao')
+        if not self.cleaned_data.get('repetir_semanalmente'):
+            return None  # caixa desmarcada: a data é ignorada
+        data = self.cleaned_data.get('data')
+        if fim is None:
+            raise forms.ValidationError('Informe até quando a reserva deve se repetir.')
+        if data and fim <= data:
+            raise forms.ValidationError('A repetição precisa terminar depois da data da reserva.')
+        semanas = settings.RESERVA_REPETICAO_MAXIMA_SEMANAS
+        if data and (fim - data).days // 7 + 1 > semanas:
+            raise forms.ValidationError(f'A repetição pode ter no máximo {semanas} semanas (cerca de um semestre).')
+        return fim
+
     def dados_reserva(self):
         """Campos que os serviços de reserva recebem (o turno e os blocos viram início e término)."""
-        campos = ('usuario', 'sala', 'data', 'horario_inicio', 'horario_fim')
+        campos = ('usuario', 'sala', 'data', 'horario_inicio', 'horario_fim', 'repetir_semanalmente', 'data_fim_repeticao')
         return {campo: self.cleaned_data[campo] for campo in campos if campo in self.cleaned_data}
 
 
@@ -93,6 +114,9 @@ class SolicitacaoForm(ReservaForm):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         del self.fields['usuario']
+        # Repetição é decisão da administração; o pedido é sempre de uma data.
+        del self.fields['repetir_semanalmente']
+        del self.fields['data_fim_repeticao']
         self.fields['sala'].queryset = Sala.objects.filter(situacao=Sala.Situacao.DISPONIVEL).order_by('bloco', 'nome')
         self.fields['blocos'].help_text = (
             f'Marque os blocos seguidos que a reserva vai ocupar. Solicite com pelo menos '

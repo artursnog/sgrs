@@ -60,6 +60,8 @@ LOGOUT_REDIRECT_URL = 'login'
 # Antecedência mínima entre o pedido do usuário comum e o início da reserva solicitada.
 # Não se aplica às reservas registradas diretamente pelo administrador.
 SOLICITACAO_ANTECEDENCIA_MINIMA_HORAS = 12
+# Limite de semanas de uma reserva com repetição semanal (cerca de um semestre).
+RESERVA_REPETICAO_MAXIMA_SEMANAS = 26
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 CSRF_COOKIE_SAMESITE = 'Lax'

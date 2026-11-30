@@ -4,7 +4,7 @@ TransactionTestCase abre transações independentes em conexões distintas: não
 substitui o teste concorrente por mocks ou por SQLite.
 """
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from threading import Barrier
 from unittest.mock import patch
 
@@ -1125,3 +1125,90 @@ class DisplayTests(BookingFixtures, TestCase):
             self.assertContains(self.client.get(reverse('bookings:booking_create')), 'data-min="2027-03-09"')
         # Na consulta de disponibilidade dá para olhar dias passados.
         self.assertNotContains(self.client.get(reverse('rooms:availability')), 'data-min')
+
+
+class WeeklyRepeatTests(BookingFixtures, TestCase):
+    """Reserva semanal: o administrador cria a mesma reserva toda semana até uma data."""
+
+    def setUp(self):
+        self.make_fixtures()  # self.day = 10/03/2027 (quarta-feira)
+        self.client.force_login(self.admin)
+
+    def criar(self, **extra):
+        return self.client.post(reverse('bookings:booking_create'), self.post_data(**extra), follow=True)
+
+    def test_cria_uma_reserva_por_semana_ate_a_data_final(self):
+        response = self.criar(repetir_semanalmente='on', data_fim_repeticao='31/03/2027')
+        self.assertContains(response, '4 reservas semanais registradas')
+        datas = list(Reserva.objects.order_by('data').values_list('data', flat=True))
+        self.assertEqual(datas, [date(2027, 3, 10), date(2027, 3, 17), date(2027, 3, 24), date(2027, 3, 31)])
+        self.assertEqual(EventoReserva.objects.filter(operacao='CRIACAO').count(), 4)
+        # Um único aviso para a série, não um por semana.
+        self.assertEqual(Notificacao.objects.filter(destinatario=self.user).count(), 1)
+        self.assertIn('4 reservas semanais', Notificacao.objects.get(destinatario=self.user).mensagem)
+
+    def test_conflito_em_uma_semana_nao_grava_nenhuma(self):
+        self.create_booking(data=date(2027, 3, 24), usuario=self.other)  # ocupa a sala na 3ª semana
+        response = self.criar(repetir_semanalmente='on', data_fim_repeticao='31/03/2027')
+        self.assertContains(response, 'Conflito na data 24/03/2027')
+        self.assertEqual(Reserva.objects.count(), 1)
+
+    def test_sem_repeticao_continua_criando_uma(self):
+        self.criar(data_fim_repeticao='31/03/2027')  # caixa desmarcada: a data é ignorada
+        self.assertEqual(Reserva.objects.count(), 1)
+
+    def test_validacoes_da_repeticao(self):
+        casos = [
+            ({}, 'Informe até quando'),
+            ({'data_fim_repeticao': '10/03/2027'}, 'terminar depois da data'),
+            ({'data_fim_repeticao': '31/12/2027'}, 'no máximo 26 semanas'),
+        ]
+        for extra, mensagem in casos:
+            with self.subTest(extra=extra):
+                self.assertContains(self.criar(repetir_semanalmente='on', **extra), mensagem)
+        self.assertEqual(Reserva.objects.count(), 0)
+
+    def test_edicao_e_solicitacao_nao_oferecem_repeticao(self):
+        booking = self.create_booking()
+        self.assertNotContains(self.client.get(reverse('bookings:booking_update', args=[booking.pk])), 'Repetir toda semana')
+        self.assertContains(self.client.get(reverse('bookings:booking_create')), 'Repetir toda semana')
+        self.client.force_login(self.user)
+        self.assertNotContains(self.client.get(reverse('bookings:booking_request')), 'Repetir toda semana')
+
+
+class BookingListFilterTests(BookingFixtures, TestCase):
+    """Filtros da lista de reservas: situação, data, sala e responsável."""
+
+    def setUp(self):
+        self.make_fixtures()
+        self.a = self.create_booking()
+        self.b = self.create_booking(sala=self.room2, usuario=self.other, data=date(2027, 3, 11))
+        self.c = self.create_booking(data=date(2027, 3, 12), horario_inicio=time(14), horario_fim=time(15))
+        self.client.force_login(self.admin)
+
+    def listar(self, **filtros):
+        return [b.pk for b in self.client.get(reverse('bookings:booking_list'), filtros).context['bookings']]
+
+    def test_filtros_por_data_sala_e_responsavel(self):
+        self.assertEqual(self.listar(data='11/03/2027'), [self.b.pk])
+        self.assertEqual(sorted(self.listar(sala=self.room.pk)), sorted([self.a.pk, self.c.pk]))
+        self.assertEqual(self.listar(responsavel='Responsável B'), [self.b.pk])
+        self.assertEqual(self.listar(sala=self.room.pk, data='12/03/2027'), [self.c.pk])
+
+    def test_data_invalida_avisa_e_nao_filtra(self):
+        response = self.client.get(reverse('bookings:booking_list'), {'data': '31/02/2027'})
+        self.assertContains(response, 'Data inválida')
+        self.assertEqual(len(response.context['bookings']), 3)
+
+    def test_usuario_comum_nao_filtra_por_responsavel(self):
+        self.client.force_login(self.user)
+        response = self.client.get(reverse('bookings:booking_list'), {'responsavel': 'Responsável B'})
+        self.assertNotContains(response, 'name="responsavel"')
+        # Continua vendo só as próprias, mesmo forçando o parâmetro.
+        self.assertEqual(sorted(b.pk for b in response.context['bookings']), sorted([self.a.pk, self.c.pk]))
+
+    def test_paginacao_mantem_os_filtros(self):
+        for semana in range(21):
+            self.create_booking(sala=self.room2, usuario=self.admin2, data=date(2027, 4, 1) + timedelta(days=7 * semana))
+        response = self.client.get(reverse('bookings:booking_list'), {'sala': self.room2.pk})
+        self.assertContains(response, f'?sala={self.room2.pk}&amp;page=2')
