@@ -1,6 +1,7 @@
-{% extends 'base.html' %}
+{% extends 'base.html' %}{% load static %}
 {% block title %}Solicitar reserva · SGRS{% endblock %}
 {% block content %}
-<div class="form-shell"><a class="small d-inline-block mb-4" href="{% url 'bookings:booking_list' %}">← Voltar</a><p class="eyebrow mb-2">Minhas reservas</p><h1>Solicitar reserva</h1><p class="text-secondary mb-4">Escolha a sala e o período. O pedido é enviado à administração e o horário só fica reservado depois da aprovação.</p>
+<div class="form-shell"><a class="small d-inline-block mb-4" href="{% url 'bookings:booking_list' %}">← Voltar</a><p class="eyebrow mb-2">Minhas reservas</p><h1>Solicitar reserva</h1><p class="text-secondary mb-4">Escolha a sala, a data, o turno e os blocos de horário. O pedido é enviado à administração e o horário só fica reservado depois da aprovação.</p>
 <div class="panel p-4 p-lg-5"><form method="post" novalidate>{% csrf_token %}<p class="required-note">* Campos obrigatórios.</p>{% include 'core/form_fields.html' %}<div class="alert alert-light border small mb-4"><strong>Antes de enviar.</strong><p class="mb-0">A reserva será registrada em seu nome. Consulte a <a href="{% url 'rooms:availability' %}" target="_blank" rel="noopener">disponibilidade das salas</a> para escolher um horário livre.</p></div><div class="d-flex flex-wrap gap-2"><button class="btn btn-primary" type="submit">Enviar solicitação</button><a class="btn btn-outline-secondary" href="{% url 'bookings:booking_list' %}">Voltar sem enviar</a></div></form></div></div>
 {% endblock %}
+{% block scripts %}<script src="{% static 'bookings/blocos.js' %}" data-url="{% url 'bookings:block_occupancy' %}" data-exceto="{{ booking.pk|default:'' }}"></script>{% endblock %}

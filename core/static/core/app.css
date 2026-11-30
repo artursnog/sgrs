@@ -4,3 +4,22 @@
 :root{--bs-link-color-rgb:17,104,89;--bs-link-hover-color-rgb:9,74,64}
 
 @media(max-width:575px){.col-4 .card-body{padding:.75rem}.col-4 .card-body .small{font-size:.75rem}}
+
+/* Blocos de horário (M1–M5, T1–T5, N1–N4) */
+.bloco-opcao { min-width: 7.5rem; text-align: left; line-height: 1.25; }
+/* Ocupado: vermelho bem visível (o Bootstrap só esmaece o botão desabilitado). */
+.bloco-opcao.bloco-ocupado,
+.btn-check:disabled + .bloco-opcao.bloco-ocupado {
+  opacity: 1; border-style: dashed; border-color: var(--bs-danger);
+  color: var(--bs-danger-text-emphasis); background: var(--bs-danger-bg-subtle); cursor: not-allowed;
+}
+.bloco-opcao.bloco-ocupado .bloco-status { font-weight: 600; color: var(--bs-danger); }
+/* Marcado e depois ficou ocupado (outra pessoa reservou): vermelho cheio, para desmarcar. */
+.btn-check:checked + .bloco-opcao.bloco-ocupado { color: #fff; background: var(--bs-danger); }
+.btn-check:checked + .bloco-opcao.bloco-ocupado .bloco-status { color: #fff; }
+.btn-check:focus-visible + .bloco-opcao { outline: 3px solid var(--bs-primary); outline-offset: 2px; }
+
+/* Calendário (flatpickr): cores do tema do sistema */
+.flatpickr-day.selected, .flatpickr-day.selected:hover, .flatpickr-day.selected:focus { background: var(--bs-primary); border-color: var(--bs-primary); }
+.flatpickr-day.today { border-color: var(--bs-primary); }
+.flatpickr-day.flatpickr-disabled, .flatpickr-day.flatpickr-disabled:hover { text-decoration: line-through; }

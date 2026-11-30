@@ -1,0 +1,17 @@
+<div class="blocos" id="{{ widget.attrs.id }}" data-blocos>
+{% for turno in widget.turnos %}
+  <fieldset class="blocos-turno mb-2" data-turno="{{ turno.codigo }}">
+    <legend class="small fw-semibold text-secondary mb-2">{{ turno.nome }} ({{ turno.codigo }})</legend>
+    <div class="d-flex flex-wrap gap-2">
+    {% for item in turno.blocos %}
+      <input type="checkbox" class="btn-check" name="{{ widget.name }}" value="{{ item.bloco.codigo }}" id="{{ item.id }}" autocomplete="off"{% if item.marcado %} checked{% endif %}>
+      <label class="btn btn-outline-primary bloco-opcao" for="{{ item.id }}" data-bloco="{{ item.bloco.codigo }}">
+        <span class="fw-semibold d-block">{{ item.bloco.codigo }}</span>
+        <span class="small">{{ item.bloco.inicio|time:'H:i' }}–{{ item.bloco.fim|time:'H:i' }}</span>
+        <span class="bloco-status small d-block" aria-live="polite"></span>
+      </label>
+    {% endfor %}
+    </div>
+  </fieldset>
+{% endfor %}
+</div>

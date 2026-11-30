@@ -10,10 +10,11 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from rooms.models import Sala
-from .models import EventoReserva, Reserva
+from .models import EventoReserva, Notificacao, Reserva
 
 
 def _lock_booking_writes():
@@ -53,47 +54,116 @@ def _snapshot(booking):
     }
 
 
+def _descricao(booking):
+    """Ex.: "Sala 01 em 30/11/2026, M345 (08:50–11:45)"."""
+    horario = f'{booking.horario_inicio:%H:%M}–{booking.horario_fim:%H:%M}'
+    if booking.horario_ufersa:
+        horario = f'{booking.horario_ufersa} ({horario})'
+    return f'{booking.sala.nome} em {booking.data:%d/%m/%Y}, {horario}'
+
+
+def _notificar(destinatario, booking, tipo, mensagem):
+    Notificacao.objects.create(destinatario=destinatario, reserva=booking, tipo=tipo, mensagem=mensagem[:300])
+
+
+def _com_motivo(texto, motivo):
+    motivo = (motivo or '').strip().rstrip('.')
+    return f'{texto} Motivo: {motivo}.' if motivo else texto
+
+
 def save_booking(*, actor, booking=None, **data):
+    repetir = bool(data.pop('repetir_semanalmente', False))
+    data_fim_repeticao = data.pop('data_fim_repeticao', None)
     allowed = {'sala', 'usuario', 'data', 'horario_inicio', 'horario_fim'}
     if set(data) - allowed:
         raise ValidationError('Foram informados campos não permitidos.')
     try:
         with transaction.atomic():
             _lock_booking_writes()
-            # Em alterações, ler a versão atual impede reativação por uma tela antiga.
-            current = Reserva.objects.select_for_update().get(pk=booking.pk) if booking else Reserva(criada_por=actor)
-            beneficiary_id = data.get('usuario', current.usuario if current.usuario_id else None)
+            # Edição de reserva única existente
+            if booking is not None:
+                current = Reserva.objects.select_for_update().get(pk=booking.pk)
+                beneficiary_id = data.get('usuario', current.usuario if current.usuario_id else None)
+                if beneficiary_id is None:
+                    raise ValidationError('Informe o responsável.')
+                beneficiary = _lock_actor_and_beneficiary(actor, beneficiary_id.pk)
+                if current.status == Reserva.Status.CANCELADA:
+                    raise ValidationError('Reservas canceladas são preservadas como histórico e não podem ser alteradas.')
+                if current.status != Reserva.Status.ATIVA:
+                    raise ValidationError('Somente reservas ativas podem ser alteradas. Aprove ou recuse a solicitação.')
+                before = _snapshot(current)
+                dono_anterior = current.usuario
+                for field, value in data.items():
+                    setattr(current, field, value)
+                current.usuario = beneficiary
+                if not current.sala_id:
+                    raise ValidationError('Informe a sala.')
+                current.sala = Sala.objects.select_for_update().get(pk=current.sala_id)
+                current.full_clean()
+                current.save()
+                after = _snapshot(current)
+                detalhes = {k: {'de': before[k], 'para': after[k]} for k in after if before[k] != after[k]}
+                EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=EventoReserva.Operacao.ALTERACAO, detalhes=detalhes)
+                T = Notificacao.Tipo
+                if dono_anterior != current.usuario:
+                    _notificar(dono_anterior, current, T.RESERVA_CANCELADA, f'A reserva #{current.pk} foi transferida para outra pessoa e não está mais em seu nome.')
+                if current.usuario != actor and dono_anterior != current.usuario:
+                    _notificar(current.usuario, current, T.RESERVA_REGISTRADA, f'A administração registrou uma reserva para você: {_descricao(current)}.')
+                elif current.usuario != actor and detalhes:
+                    _notificar(current.usuario, current, T.RESERVA_ALTERADA, f'Sua reserva #{current.pk} foi alterada: {_descricao(current)}.')
+                return current
+
+            # Criação de nova reserva (única ou recorrente semanal)
+            beneficiary_id = data.get('usuario')
             if beneficiary_id is None:
                 raise ValidationError('Informe o responsável.')
             beneficiary = _lock_actor_and_beneficiary(actor, beneficiary_id.pk)
-            if current.pk and current.status == Reserva.Status.CANCELADA:
-                raise ValidationError('Reservas canceladas são preservadas como histórico e não podem ser alteradas.')
-            if current.pk and current.status != Reserva.Status.ATIVA:
-                raise ValidationError('Somente reservas ativas podem ser alteradas. Aprove ou recuse a solicitação.')
-            before = _snapshot(current) if current.pk else None
-            for field, value in data.items():
-                setattr(current, field, value)
-            current.usuario = beneficiary
-            if not current.sala_id:
+            sala_id = data['sala'].pk if data.get('sala') else None
+            if not sala_id:
                 raise ValidationError('Informe a sala.')
-            current.sala = Sala.objects.select_for_update().get(pk=current.sala_id)
-            current.full_clean()
-            current.save()
-            # Mesma transação da reserva: não existe reserva sem evento nem evento sem reserva.
-            after = _snapshot(current)
-            if before is None:
-                operacao, detalhes = EventoReserva.Operacao.CRIACAO, after
-            else:
-                operacao = EventoReserva.Operacao.ALTERACAO
-                detalhes = {k: {'de': before[k], 'para': after[k]} for k in after if before[k] != after[k]}
-            EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=operacao, detalhes=detalhes)
-            return current
+            sala = Sala.objects.select_for_update().get(pk=sala_id)
+
+            data_inicial = data['data']
+            datas = [data_inicial]
+            if repetir and data_fim_repeticao:
+                proxima = data_inicial + timedelta(days=7)
+                while proxima <= data_fim_repeticao:
+                    datas.append(proxima)
+                    proxima += timedelta(days=7)
+
+            criadas = []
+            for dt in datas:
+                nova = Reserva(
+                    criada_por=actor,
+                    sala=sala,
+                    usuario=beneficiary,
+                    data=dt,
+                    horario_inicio=data['horario_inicio'],
+                    horario_fim=data['horario_fim'],
+                )
+                try:
+                    nova.full_clean()
+                except ValidationError as err:
+                    if len(datas) > 1:
+                        raise ValidationError(f'Conflito na data {dt:%d/%m/%Y}: {" ".join(err.messages)}')
+                    raise
+                nova.save()
+                EventoReserva.objects.create(reserva=nova, responsavel=actor, operacao=EventoReserva.Operacao.CRIACAO, detalhes=_snapshot(nova))
+                criadas.append(nova)
+
+            if beneficiary != actor:
+                if len(criadas) == 1:
+                    _notificar(beneficiary, criadas[0], Notificacao.Tipo.RESERVA_REGISTRADA, f'A administração registrou uma reserva para você: {_descricao(criadas[0])}.')
+                else:
+                    _notificar(beneficiary, criadas[0], Notificacao.Tipo.RESERVA_REGISTRADA, f'A administração registrou {len(criadas)} reservas semanais para você na sala {sala.nome} de {datas[0]:%d/%m/%Y} a {datas[-1]:%d/%m/%Y}.')
+            # A primeira reserva representa a série; a view usa o total na mensagem.
+            criadas[0].total_da_serie = len(criadas)
+            return criadas[0]
     except IntegrityError as exc:
-        # Fora do bloco atomic: o rollback já ocorreu, sem transação quebrada na view.
         raise _translate_integrity_error(exc) from exc
 
 
-def cancel_booking(*, actor, booking):
+def cancel_booking(*, actor, booking, motivo=''):
     with transaction.atomic():
         _lock_booking_writes()
         current = Reserva.objects.select_for_update().get(pk=booking.pk)
@@ -103,7 +173,10 @@ def cancel_booking(*, actor, booking):
         if current.status != Reserva.Status.CANCELADA:
             current.status = Reserva.Status.CANCELADA
             current.save(update_fields=['status', 'atualizada_em'])
-            EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=EventoReserva.Operacao.CANCELAMENTO)
+            motivo = (motivo or '').strip()[:200]
+            EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=EventoReserva.Operacao.CANCELAMENTO, detalhes={'motivo': motivo} if motivo else {})
+            if current.usuario_id != actor.pk:
+                _notificar(current.usuario, current, Notificacao.Tipo.RESERVA_CANCELADA, _com_motivo(f'Sua reserva #{current.pk} foi cancelada pela administração: {_descricao(current)}.', motivo))
         return current
 
 
@@ -125,10 +198,13 @@ def request_booking(*, actor, sala, data, horario_inicio, horario_fim):
         booking.full_clean()
         booking.save()
         EventoReserva.objects.create(reserva=booking, responsavel=requester, operacao=EventoReserva.Operacao.SOLICITACAO, detalhes=_snapshot(booking))
+        administradores = get_user_model().objects.filter(tipo_perfil='ADMINISTRADOR', esta_ativo=True)
+        for admin in administradores:
+            _notificar(admin, booking, Notificacao.Tipo.NOVA_SOLICITACAO, f'{requester.nome} pediu {_descricao(booking)}. Aguardando sua decisão.')
         return booking
 
 
-def _decide_request(*, actor, booking, status, operacao):
+def _decide_request(*, actor, booking, status, operacao, motivo=''):
     try:
         with transaction.atomic():
             _lock_booking_writes()
@@ -142,7 +218,12 @@ def _decide_request(*, actor, booking, status, operacao):
                 current.sala = Sala.objects.select_for_update().get(pk=current.sala_id)
                 current.full_clean()
             current.save(update_fields=['status', 'atualizada_em'])
-            EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=operacao)
+            motivo = (motivo or '').strip()[:200]
+            EventoReserva.objects.create(reserva=current, responsavel=actor, operacao=operacao, detalhes={'motivo': motivo} if motivo else {})
+            if status == Reserva.Status.ATIVA:
+                _notificar(current.usuario, current, Notificacao.Tipo.SOLICITACAO_APROVADA, f'Sua solicitação #{current.pk} foi aprovada: {_descricao(current)}. A sala está reservada para você.')
+            else:
+                _notificar(current.usuario, current, Notificacao.Tipo.SOLICITACAO_RECUSADA, _com_motivo(f'Sua solicitação #{current.pk} foi recusada: {_descricao(current)}.', motivo))
             return current
     except IntegrityError as exc:
         raise _translate_integrity_error(exc) from exc
@@ -152,8 +233,8 @@ def approve_request(*, actor, booking):
     return _decide_request(actor=actor, booking=booking, status=Reserva.Status.ATIVA, operacao=EventoReserva.Operacao.APROVACAO)
 
 
-def reject_request(*, actor, booking):
-    return _decide_request(actor=actor, booking=booking, status=Reserva.Status.RECUSADA, operacao=EventoReserva.Operacao.RECUSA)
+def reject_request(*, actor, booking, motivo=''):
+    return _decide_request(actor=actor, booking=booking, status=Reserva.Status.RECUSADA, operacao=EventoReserva.Operacao.RECUSA, motivo=motivo)
 
 
 def withdraw_request(*, actor, booking):
@@ -171,3 +252,65 @@ def withdraw_request(*, actor, booking):
         EventoReserva.objects.create(reserva=current, responsavel=requester, operacao=EventoReserva.Operacao.CANCELAMENTO)
         return current
 
+
+
+def reservas_futuras(*, sala=None, usuario=None, data_inicio=None, data_fim=None):
+    """Reservas ativas e pedidos pendentes que ainda não começaram, de uma sala ou de um usuário.
+
+    As que já começaram ou terminaram ficam como estão: são histórico.
+    """
+    agora = timezone.localtime()
+    queryset = Reserva.objects.filter(status__in=[Reserva.Status.ATIVA, Reserva.Status.PENDENTE]).filter(
+        Q(data__gt=agora.date()) | Q(data=agora.date(), horario_inicio__gte=agora.time().replace(second=0, microsecond=0))
+    )
+    if sala is not None:
+        queryset = queryset.filter(sala=sala)
+    if usuario is not None:
+        queryset = queryset.filter(usuario=usuario)
+    if data_inicio is not None:
+        queryset = queryset.filter(data__gte=data_inicio)
+    if data_fim is not None:
+        queryset = queryset.filter(data__lte=data_fim)
+    return queryset.select_related('sala', 'usuario').order_by('data', 'horario_inicio', 'pk')
+
+
+def encerrar_reservas_futuras(*, actor, motivo, sala=None, usuario=None, data_inicio=None, data_fim=None):
+    """Cancela as reservas e recusa os pedidos futuros de uma sala indisponível ou de um usuário desativado.
+
+    Chame dentro da mesma transação que muda a sala ou o usuário. Cada reserva
+    ganha um evento com o motivo, e o responsável recebe uma notificação.
+    Devolve quantas reservas foram encerradas.
+    """
+    with transaction.atomic():
+        _lock_booking_writes()
+        encerradas = list(reservas_futuras(sala=sala, usuario=usuario, data_inicio=data_inicio, data_fim=data_fim).select_for_update(of=('self',)))
+        for booking in encerradas:
+            pendente = booking.status == Reserva.Status.PENDENTE
+            booking.status = Reserva.Status.RECUSADA if pendente else Reserva.Status.CANCELADA
+            booking.save(update_fields=['status', 'atualizada_em'])
+            operacao = EventoReserva.Operacao.RECUSA if pendente else EventoReserva.Operacao.CANCELAMENTO
+            EventoReserva.objects.create(reserva=booking, responsavel=actor, operacao=operacao, detalhes={'motivo': motivo})
+            if usuario is None:  # conta desativada não acessa o sistema; não há a quem avisar
+                tipo = Notificacao.Tipo.SOLICITACAO_RECUSADA if pendente else Notificacao.Tipo.RESERVA_CANCELADA
+                acao = 'recusada' if pendente else 'cancelada'
+                nome = 'solicitação' if pendente else 'reserva'
+                _notificar(booking.usuario, booking, tipo, _com_motivo(f'Sua {nome} #{booking.pk} foi {acao}: {_descricao(booking)}.', motivo))
+        return len(encerradas)
+
+
+def interditar_sala(*, actor, sala, data_inicio, data_fim, motivo):
+    """Fecha a sala só nesse período e encerra as reservas e pedidos dele. Devolve (interdição, quantas encerradas)."""
+    from rooms.models import Interdicao
+
+    with transaction.atomic():
+        _lock_booking_writes()  # nenhuma reserva nova entra no período enquanto a interdição é criada
+        if not get_user_model().objects.filter(pk=actor.pk, tipo_perfil='ADMINISTRADOR', esta_ativo=True).exists():
+            raise PermissionDenied('Apenas administradores ativos podem interditar salas.')
+        interdicao = Interdicao(sala=sala, data_inicio=data_inicio, data_fim=data_fim, motivo=motivo.strip(), criada_por=actor)
+        interdicao.full_clean()
+        interdicao.save()
+        encerradas = encerrar_reservas_futuras(
+            actor=actor, sala=sala, data_inicio=data_inicio, data_fim=data_fim,
+            motivo=f'sala interditada {interdicao.periodo} — {interdicao.motivo}',
+        )
+        return interdicao, encerradas

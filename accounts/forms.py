@@ -3,6 +3,7 @@ from django.contrib.auth.forms import AuthenticationForm
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 
+from bookings.forms import ConfirmaEncerramentoMixin
 from core.forms import BootstrapFormMixin
 
 from .models import Usuario
@@ -79,10 +80,21 @@ class UsuarioCreateForm(UsuarioFormBase):
         self.fields["password2"].required = True
 
 
-class UsuarioUpdateForm(UsuarioFormBase):
+class UsuarioUpdateForm(ConfirmaEncerramentoMixin, UsuarioFormBase):
+    pede_motivo = False  # motivo fixo: conta desativada
+
+    def reservas_afetadas(self, cleaned):
+        # Só quando a conta estava ativa (no banco) e passa a inativa.
+        if cleaned.get("esta_ativo") or not Usuario.objects.filter(pk=self.instance.pk, esta_ativo=True).exists():
+            return None
+        from bookings.services import reservas_futuras
+
+        return reservas_futuras(usuario=self.instance)
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["password1"].help_text = "Deixe os dois campos vazios para manter a senha atual."
+
 
     def _deixaria_sem_administrador(self, cleaned):
         """True se salvar estes dados deixaria o sistema sem nenhum administrador ativo.
