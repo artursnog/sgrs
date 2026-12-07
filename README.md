@@ -3,6 +3,8 @@ Aplicação web desenvolvida para centralizar o cadastro, o acompanhamento de es
 
 Disciplina: PEX0162 - Engenharia de Software
 
+Integrantes: Alicia Samilly Oliveira Bento, Artur Santos Nogueira, Laura Beatriz Nogueira Pessoa, Marcelo Caat Amaral do Nascimento, Samuel Sarmento Ferreira
+
 UFERSA – Departamento de Engenharias e Tecnologia (Campus Pau dos Ferros/RN)
 
 # Sobre o Projeto
